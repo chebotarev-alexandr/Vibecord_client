@@ -3,6 +3,18 @@
 Десктопный клиент Discord-подобного мессенджера для macOS, Windows и Linux.
 Сервер (Go) — отдельный репозиторий: [Vibecord_server](https://github.com/chebotarev-alexandr/Vibecord_server).
 
+## Готовые сборки
+
+Все билды лежат в **[Releases → Vibecord_client](https://github.com/chebotarev-alexandr/Vibecord_client/releases)**:
+
+| Платформа | Файлы |
+|---|---|
+| Linux | `.deb` (Debian/Ubuntu), `.AppImage` |
+| macOS | `.dmg` и `.zip` — отдельно Intel (x64) и Apple Silicon (arm64) |
+| Windows | `.exe` установщик (NSIS) и portable `.exe` |
+
+Сборка идёт автоматически в GitHub Actions по тегу `v*` (`.github/workflows/build.yml`).
+
 ## Возможности
 
 - серверы (гильдии) с инвайт-кодом, текстовые каналы, голосовые каналы с правами;

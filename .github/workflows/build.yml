@@ -5,6 +5,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -12,11 +15,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            cmd: npm run dist:linux
+            args: --linux --x64
           - os: macos-latest
-            cmd: npm run dist:mac
+            args: --mac --x64 --arm64
           - os: windows-latest
-            cmd: npm run dist:win
+            args: --win --x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +31,7 @@ jobs:
       - name: Install deps
         run: npm ci || npm install
       - name: Build
-        run: ${{ matrix.cmd }}
+        run: npx electron-builder ${{ matrix.args }} --publish never
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Upload artifacts
@@ -42,3 +45,20 @@ jobs:
             dist/*.zip
             dist/*.exe
           if-no-files-found: ignore
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: List files
+        run: ls -lh dist
+      - name: Attach builds to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
