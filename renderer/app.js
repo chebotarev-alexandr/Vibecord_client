@@ -36,6 +36,18 @@ const state = {
   currentGuildId: null,
   currentChannelId: null,
   messages: {}, // channelId -> [msg]
+  dms: [],            // список личных диалогов
+  dmMessages: {},     // dmId -> [msg]
+  currentDMId: null,  // открытый диалог
+  dmMode: false,
+  unread: {},         // channelId -> счётчик
+  soundboard: [],     // звуки текущего сервера
+  pendingAttachments: [], // загруженные, но не отправленные файлы
+  sbMuted: localStorage.getItem('dl-sb-muted') === '1',
+  notifySounds: localStorage.getItem('dl-notify-sound') !== '0',
+  deafened: localStorage.getItem('dl-deafen') === '1',
+  soundboards: {},
+  soundboardOpen: false,
   ws: null,
   modalOnClose: null,
   ice: [{ urls: 'stun:stun.l.google.com:19302' }],
@@ -116,6 +128,47 @@ function wsSend(obj) {
   }
 }
 
+async function apiUpload(path, form) {
+  const res = await fetch(state.server + path, {
+    method: 'POST',
+    headers: {
+      ...(state.token ? { Authorization: 'Bearer ' + state.token } : {}),
+      ...(state.secret ? { 'X-DL-Secret': state.secret } : {}),
+    },
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'HTTP ' + res.status);
+  return data;
+}
+
+function playBlip() {
+  if (!state.notifySounds) return;
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    const ctx = playBlip._ctx || (playBlip._ctx = new Ctx());
+    const o = ctx.createOscillator();
+    const g = ctx.createGain();
+    o.type = 'sine';
+    o.frequency.value = 880;
+    g.gain.setValueAtTime(0.0001, ctx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.1, ctx.currentTime + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
+    o.connect(g).connect(ctx.destination);
+    o.start();
+    o.stop(ctx.currentTime + 0.26);
+  } catch {}
+}
+
+function notify(title, body) {
+  try {
+    if ('Notification' in window && Notification.permission === 'granted' && !document.hasFocus()) {
+      new Notification(title, { body, silent: true });
+    }
+  } catch {}
+  try { if (!document.hasFocus()) document.title = '● ' + title; } catch {}
+}
+
 /* ---------------- modal ---------------- */
 
 function openModal(html, onClose) {
@@ -170,6 +223,7 @@ async function enterApp() {
   $('app-view').classList.remove('hidden');
   $('user-name').textContent = state.me.username;
   $('user-initial').textContent = (state.me.username || '?').slice(0, 1).toUpperCase();
+  try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); } catch {}
   try {
     await refreshMe();
   } catch (e) {
@@ -181,12 +235,16 @@ async function enterApp() {
   } catch {}
   connectWS();
   if (state.guilds.length && !state.currentGuildId) selectGuild(state.guilds[0].id);
+  loadSoundboard();
   renderAll();
+  renderDMList();
 }
 
 async function refreshMe() {
   const data = await api('GET', '/api/me');
   state.guilds = data.guilds || [];
+  state.dms = data.dms || [];
+  state.unread = data.unread || {};
   if (data.user) state.me = data.user;
 }
 
@@ -213,8 +271,34 @@ function handleWS(msg) {
   switch (msg.type) {
     case 'message': {
       const arr = (state.messages[msg.channelId] = state.messages[msg.channelId] || []);
-      arr.push(msg.message);
-      if (msg.channelId === state.currentChannelId) renderMessages();
+      if (!arr.find((m) => m.id === msg.message.id)) arr.push(msg.message);
+      const mine = msg.message.userId === state.me.id;
+      if (!state.dmMode && msg.channelId === state.currentChannelId) {
+        renderMessages();
+        markChannelRead(msg.channelId);
+      } else if (!mine) {
+        state.unread[msg.channelId] = (state.unread[msg.channelId] || 0) + 1;
+        renderChannelList();
+        renderGuildList();
+        const g = currentGuild();
+        const ch = g && g.channels.find((c) => c.id === msg.channelId);
+        playBlip();
+        notify('# ' + (ch ? ch.name : 'канал'), msg.message.username + ': ' + (msg.message.content || 'файл'));
+      }
+      break;
+    }
+    case 'dm_message': {
+      const arr = (state.dmMessages[msg.dmId] = state.dmMessages[msg.dmId] || []);
+      if (!arr.find((m) => m.id === msg.message.id)) arr.push(msg.message);
+      const mine = msg.message.userId === state.me.id;
+      if (state.dmMode && state.currentDMId === msg.dmId) {
+        renderMessages();
+        markDMRead(msg.dmId);
+      } else if (!mine) {
+        playBlip();
+        notify(msg.message.username, msg.message.content || 'файл');
+      }
+      refreshDMs();
       break;
     }
     case 'voice_update': {
@@ -226,6 +310,32 @@ function handleWS(msg) {
         renderVoiceView();
       }
       renderChannelList();
+      break;
+    }
+    case 'voice_taken': {
+      if (state.voice.joined) {
+        leaveVoice(true);
+        toast('Голос перешёл на другое устройство');
+      }
+      break;
+    }
+    case 'soundboard_update': {
+      state.soundboards = state.soundboards || {};
+      state.soundboards[msg.guildId] = msg.sounds || [];
+      const g = currentGuild();
+      if (g && g.id === msg.guildId) state.soundboard = state.soundboards[msg.guildId];
+      if (state.soundboardOpen) renderSoundboardPanel();
+      break;
+    }
+    case 'sound_play': {
+      if (state.voice.joined && msg.channelId === state.voice.channelId && !state.sbMuted && !state.deafened) {
+        try {
+          const a = new Audio(state.server + msg.sound.url);
+          a.volume = 0.85;
+          a.play().catch(() => {});
+        } catch {}
+        toast('🎵 ' + msg.username + ': ' + msg.sound.name);
+      }
       break;
     }
     case 'signal': {
@@ -271,22 +381,59 @@ function currentChannel() {
   if (!g) return null;
   return g.channels.find((c) => c.id === state.currentChannelId) || null;
 }
-function isAdminRole(role) { return role === 'owner' || role === 'admin'; }
+const PERM = {
+  VIEW: 1, READ: 2, SEND: 4, ATTACH: 8, MANAGE_MSG: 16,
+  CONNECT: 32, SPEAK: 64, STREAM: 128, SOUND: 256,
+  MANAGE_CH: 512, MANAGE_ROLES: 1024, MANAGE_GUILD: 2048, ADMIN: 4096,
+};
+
+const PERM_LIST = [
+  ['VIEW', 'Видеть канал'],
+  ['READ', 'Читать историю'],
+  ['SEND', 'Писать сообщения'],
+  ['ATTACH', 'Прикреплять файлы'],
+  ['MANAGE_MSG', 'Удалять сообщения'],
+  ['CONNECT', 'Подключаться к голосу'],
+  ['SPEAK', 'Говорить'],
+  ['STREAM', 'Стримить и камеру'],
+  ['SOUND', 'Использовать саундпад'],
+  ['MANAGE_CH', 'Управлять каналами'],
+  ['MANAGE_ROLES', 'Управлять ролями'],
+  ['MANAGE_GUILD', 'Управлять сервером'],
+  ['ADMIN', 'Администратор'],
+];
+
+function hasPerm(bit, ch) {
+  const g = currentGuild();
+  if (!g) return false;
+  const perms = (ch && typeof ch.myPerms === 'number') ? ch.myPerms : (g.myPerms || 0);
+  if (perms & PERM.ADMIN) return true;
+  return (perms & bit) !== 0;
+}
+
+function canManageGuild() { const g = currentGuild(); return !!g && ((g.myPerms || 0) & (PERM.MANAGE_GUILD | PERM.ADMIN)) !== 0; }
+function canManageRoles() { const g = currentGuild(); return !!g && ((g.myPerms || 0) & (PERM.MANAGE_ROLES | PERM.ADMIN)) !== 0; }
 
 function selectGuild(id) {
   state.currentGuildId = id;
   state.currentChannelId = null;
+  state.dmMode = false;
+  state.currentDMId = null;
   if (state.voice.joined) leaveVoice();
   renderAll();
+  renderDMList();
+  loadSoundboard();
 }
 
 function selectChannel(id) {
+  state.dmMode = false;
+  state.currentDMId = null;
   state.currentChannelId = id;
   const ch = currentChannel();
   if (ch && ch.type === 'voice') {
     renderAll();
   } else {
-    loadMessages(id);
+    loadMessages(id).then(() => { if (ch && ch.type === 'text') markChannelRead(id); });
     renderAll();
   }
 }
@@ -301,18 +448,59 @@ function renderAll() {
   renderVoiceView();
 }
 
+function guildUnread(g) {
+  let n = 0;
+  for (const c of g.channels || []) if (c.type === 'text') n += state.unread[c.id] || 0;
+  return n;
+}
+
 function renderGuildList() {
   const el = $('guild-list');
   el.innerHTML = state.guilds
-    .map((g) => `<div class="guild-icon ${g.id === state.currentGuildId ? 'active' : ''}" data-gid="${g.id}" title="${esc(g.name)}">${esc((g.name || '?').slice(0, 1).toUpperCase())}</div>`)
+    .map((g) => {
+      const unread = guildUnread(g);
+      return `<div class="guild-icon ${g.id === state.currentGuildId && !state.dmMode ? 'active' : ''}" data-gid="${g.id}" title="${esc(g.name)}">${esc((g.name || '?').slice(0, 1).toUpperCase())}${unread ? '<span class="g-dot"></span>' : ''}</div>`;
+    })
     .join('');
   el.querySelectorAll('.guild-icon').forEach((node) => {
     node.onclick = () => selectGuild(node.dataset.gid);
   });
+  const dmBtn = $('btn-dms');
+  if (dmBtn) {
+    dmBtn.classList.toggle('active', !!state.dmMode);
+    const n = dmTotalUnread();
+    dmBtn.innerHTML = ic('chat') + (n ? '<span class="g-dot"></span>' : '');
+  }
+}
+
+function accentFor(name) { return `hsl(${hueFor(name)} 55% 60%)`; }
+
+function avatarHtml(user, cls) {
+  const name = (user && user.username) || '?';
+  if (user && user.avatar) {
+    return `<span class="${cls} has-img"><img src="${esc(state.server + user.avatar)}" alt=""></span>`;
+  }
+  const accent = (user && user.accent) || accentFor(name);
+  return `<span class="${cls}" style="background:${esc(accent)}22;color:${esc(accent)};border:1px solid ${esc(accent)}55">${esc(name.slice(0, 1).toUpperCase())}</span>`;
 }
 
 function renderSidebar() {
   const g = currentGuild();
+  const dmMode = !!state.dmMode;
+  $('channel-list').classList.toggle('hidden', dmMode);
+  $('dm-list').classList.toggle('hidden', !dmMode);
+  $('guild-tools').classList.toggle('hidden', dmMode || !g);
+  $('btn-add-channel').classList.toggle('hidden', dmMode);
+  $('btn-new-dm').classList.toggle('hidden', !dmMode);
+
+  if (dmMode) {
+    $('guild-name').textContent = 'Личные сообщения';
+    $('invite-box').classList.add('hidden');
+    $('invite-code').textContent = '—';
+    renderDMList();
+    return;
+  }
+  $('invite-box').classList.remove('hidden');
   if (!g) {
     $('guild-name').textContent = '—';
     $('invite-code').textContent = '—';
@@ -322,7 +510,8 @@ function renderSidebar() {
   }
   $('guild-name').textContent = g.name;
   $('invite-code').textContent = g.inviteCode || '—';
-  $('btn-add-channel').disabled = !isAdminRole(g.role);
+  $('btn-add-channel').disabled = !hasPerm(PERM.MANAGE_CH);
+  $('btn-roles').classList.toggle('hidden', !canManageRoles());
   renderChannelList();
 }
 
@@ -339,8 +528,8 @@ function memberRowHtml(p) {
   const vol = you
     ? ''
     : `<input class="mem-vol" type="range" min="0" max="100" value="${Math.round(volumeFor('mic', p.userId) * 100)}" data-uid="${esc(p.userId)}" title="Громкость: ${esc(p.username)}">`;
-  return `<div class="member ${you ? 'me' : ''}">
-    <span class="mem-avatar" style="${avatarStyle(p.username)}">${esc((p.username || '?').slice(0, 1).toUpperCase())}</span>
+  return `<div class="member ${you ? 'me' : ''}" data-uid="${esc(p.userId)}">
+    ${avatarHtml(p, 'mem-avatar')}
     <span class="mem-name">${esc(p.username)}${you ? ' (вы)' : ''}</span>
     <span class="mem-icons">${icons}</span>
     ${vol}
@@ -351,7 +540,6 @@ function renderChannelList() {
   const g = currentGuild();
   const el = $('channel-list');
   if (!g) { el.innerHTML = ''; return; }
-  const admin = isAdminRole(g.role);
   el.innerHTML = sortedChannels(g)
     .map((c) => {
       const icon = c.type === 'text' ? ic('hash') : ic('volume');
@@ -359,11 +547,15 @@ function renderChannelList() {
       const membersHtml = members.length
         ? `<div class="channel-members">${members.map(memberRowHtml).join('')}</div>`
         : '';
+      const unread = c.type === 'text' ? (state.unread[c.id] || 0) : 0;
+      const badge = unread ? `<span class="ch-badge">${unread > 99 ? '99+' : unread}</span>` : '';
+      const canManage = hasPerm(PERM.MANAGE_CH, c);
       return `<div class="channel-block">
-        <div class="channel-row ${c.id === state.currentChannelId ? 'active' : ''}" data-cid="${c.id}">
+        <div class="channel-row ${c.id === state.currentChannelId && !state.dmMode ? 'active' : ''} ${unread ? 'unread' : ''}" data-cid="${c.id}">
           <span class="ch-icon">${icon}</span>
           <span class="ch-name">${esc(c.name)}</span>
-          ${admin ? `<button class="ch-gear" data-gear="${c.id}" title="Настройки канала">${ic('gear', 'ic-sm')}</button>` : ''}
+          ${badge}
+          ${canManage ? `<button class="ch-gear" data-gear="${c.id}" title="Настройки канала">${ic('gear', 'ic-sm')}</button>` : ''}
         </div>
         ${membersHtml}
       </div>`;
@@ -374,6 +566,10 @@ function renderChannelList() {
       if (ev.target && ev.target.dataset && ev.target.dataset.gear) {
         openChannelSettings(ev.target.dataset.gear);
         return;
+      }
+      if (ev.target && ev.target.closest && ev.target.closest('.member')) {
+        const uid = ev.target.closest('.member').dataset.uid;
+        if (uid && uid !== state.me.id) { openProfile(uid); return; }
       }
       selectChannel(node.dataset.cid);
     };
@@ -387,7 +583,118 @@ function renderChannelList() {
   });
 }
 
+/* ---------------- личные сообщения ---------------- */
+
+function renderDMList() {
+  const el = $('dm-list');
+  if (!el) return;
+  const dms = state.dms || [];
+  if (!dms.length) {
+    el.innerHTML = '<div class="dm-empty">Пока нет диалогов</div>';
+    return;
+  }
+  el.innerHTML = dms
+    .map((d) => {
+      const active = state.dmMode && state.currentDMId === d.id;
+      const unread = d.unread || 0;
+      return `<div class="dm-row ${active ? 'active' : ''}" data-dmid="${d.id}">
+        ${avatarHtml({ username: d.username, avatar: d.avatar, accent: d.accent }, 'dm-avatar')}
+        <span class="dm-info">
+          <span class="dm-name">${esc(d.username)}</span>
+          <span class="dm-last">${esc(d.lastMessage || 'нет сообщений')}</span>
+        </span>
+        ${unread ? `<span class="ch-badge">${unread > 99 ? '99+' : unread}</span>` : ''}
+      </div>`;
+    })
+    .join('');
+  el.querySelectorAll('.dm-row').forEach((node) => {
+    node.onclick = () => openDM(node.dataset.dmid);
+  });
+}
+
+function dmTotalUnread() {
+  return (state.dms || []).reduce((n, d) => n + (d.unread || 0), 0);
+}
+
+function refreshDMs() {
+  api('GET', '/api/dms')
+    .then((data) => {
+      state.dms = data.dms || [];
+      renderDMList();
+      renderGuildList();
+      if (state.dmMode) renderSidebar();
+    })
+    .catch(() => {});
+}
+
+async function openDM(dmId) {
+  state.dmMode = true;
+  state.currentDMId = dmId;
+  state.currentChannelId = null;
+  renderSidebar();
+  renderMain();
+  renderGuildList();
+  try {
+    const data = await api('GET', `/api/dms/${dmId}/messages`);
+    state.dmMessages[dmId] = data.messages || [];
+  } catch (e) {
+    toast('Не удалось загрузить диалог: ' + e.message);
+  }
+  renderMessages();
+  markDMRead(dmId);
+}
+
+function markDMRead(dmId) {
+  const d = (state.dms || []).find((x) => x.id === dmId);
+  if (d) d.unread = 0;
+  api('POST', `/api/dms/${dmId}/read`, {}).then(() => { renderDMList(); renderGuildList(); }).catch(() => {});
+}
+
+function markChannelRead(channelId) {
+  if (!state.unread[channelId]) return;
+  state.unread[channelId] = 0;
+  api('POST', `/api/channels/${channelId}/read`, {}).catch(() => {});
+  renderChannelList();
+  renderGuildList();
+}
+
+function openNewDM() {
+  // собрать всех известных пользователей из гильдий
+  const people = new Map();
+  for (const g of state.guilds) {
+    for (const m of g.members || []) {
+      if (m.userId !== state.me.id) people.set(m.userId, m);
+    }
+  }
+  const list = [...people.values()];
+  openModal(`
+    <h2>Новый диалог</h2>
+    ${list.length ? `<div class="dm-pick">${list
+      .map((u) => `<button class="dm-pick-row" data-uid="${esc(u.userId)}">
+        ${avatarHtml(u, 'dm-avatar')}<span>${esc(u.username)}</span></button>`)
+      .join('')}</div>` : '<div class="m-note">Пока не с кем переписываться — вступи в сервер</div>'}
+    <div class="m-actions"><button class="m-cancel" id="m-cancel">Закрыть</button></div>
+  `);
+  $('m-cancel').onclick = closeModal;
+  document.querySelectorAll('.dm-pick-row').forEach((b) => {
+    b.onclick = async () => {
+      try {
+        const d = await api('POST', `/api/dms/${b.dataset.uid}`, {});
+        closeModal();
+        await refreshDMs();
+        openDM(d.id);
+      } catch (e) { toast(e.message); }
+    };
+  });
+}
+
 function renderMainHeader() {
+  if (state.dmMode) {
+    const d = (state.dms || []).find((x) => x.id === state.currentDMId);
+    $('main-title').innerHTML = ic('chat') + `<span>${esc(d ? d.username : 'Личные сообщения')}</span>`;
+    $('main-sub').textContent = 'личный диалог';
+    return;
+  }
   const ch = currentChannel();
   const g = currentGuild();
   if (!ch) {
@@ -396,17 +703,16 @@ function renderMainHeader() {
     return;
   }
   $('main-title').innerHTML = (ch.type === 'text' ? ic('hash') : ic('volume')) + `<span>${esc(ch.name)}</span>`;
-  const perms = ch.permissions || {};
-  const role = g ? g.role : '';
-  $('main-sub').textContent = ch.type === 'voice'
-    ? `подключение: ${permLabel(perms.connect, role)} · микрофон: ${permLabel(perms.speak, role)} · стрим: ${permLabel(perms.stream, role)}`
-    : '';
-}
-
-function permLabel(p, role) {
-  if (p === 'admin') return 'админы';
-  if (p === 'none') return 'никто';
-  return 'все';
+  if (ch.type === 'voice') {
+    const parts = [];
+    parts.push('голос: ' + (hasPerm(PERM.CONNECT, ch) ? 'да' : 'нет'));
+    parts.push('микрофон: ' + (hasPerm(PERM.SPEAK, ch) ? 'да' : 'нет'));
+    parts.push('стрим: ' + (hasPerm(PERM.STREAM, ch) ? 'да' : 'нет'));
+    parts.push('саундпад: ' + (hasPerm(PERM.SOUND, ch) ? 'да' : 'нет'));
+    $('main-sub').textContent = parts.join(' · ');
+  } else {
+    $('main-sub').textContent = hasPerm(PERM.SEND, ch) ? '' : 'только чтение';
+  }
 }
 
 function renderMain() {
@@ -414,6 +720,12 @@ function renderMain() {
   const ch = currentChannel();
   const chat = $('chat-view');
   const voice = $('voice-view');
+  if (state.dmMode) {
+    voice.classList.add('hidden');
+    chat.classList.remove('hidden');
+    renderMessages();
+    return;
+  }
   if (ch && ch.type === 'voice') {
     chat.classList.add('hidden');
     voice.classList.remove('hidden');
@@ -428,12 +740,34 @@ function renderMain() {
   }
 }
 
+function renderUserBadge() {
+  const el = $('user-avatar');
+  if (!el) return;
+  const u = state.me || {};
+  if (u.avatar) {
+    el.innerHTML = `<img src="${esc(state.server + u.avatar)}" alt=""><span class="live-dot"></span>`;
+    el.style.background = '';
+    el.style.color = '';
+  } else if (u.accent) {
+    el.innerHTML = `<span id="user-initial">${esc((u.username || '?').slice(0, 1).toUpperCase())}</span><span class="live-dot"></span>`;
+    el.style.background = u.accent + '22';
+    el.style.color = u.accent;
+  }
+}
+
 function renderControls() {
   const m = state.media;
   const micBtn = $('btn-mic');
-  micBtn.classList.toggle('on', !m.muted);
-  micBtn.classList.toggle('off', m.muted);
-  micBtn.innerHTML = ic(m.muted ? 'mic-off' : 'mic');
+  micBtn.classList.toggle('on', !m.muted && !state.deafened);
+  micBtn.classList.toggle('off', m.muted || state.deafened);
+  micBtn.innerHTML = ic(m.muted || state.deafened ? 'mic-off' : 'mic');
+  micBtn.title = state.deafened ? 'Микрофон (всё заглушено)' : (m.muted ? 'Включить микрофон' : 'Выключить микрофон');
+  const deaf = $('btn-deafen');
+  if (deaf) {
+    deaf.classList.toggle('off', !!state.deafened);
+    deaf.classList.toggle('on', !state.deafened);
+    deaf.title = state.deafened ? 'Включить звук' : 'Заглушить микрофон и весь звук';
+  }
   $('user-panel').classList.toggle('in-voice', !!state.voice.joined);
   $('btn-cam').classList.toggle('on', !!m.camTrack);
   $('btn-screen').classList.toggle('on', !!m.screenTrack);
@@ -441,6 +775,7 @@ function renderControls() {
   $('btn-noise').classList.toggle('on', !!noiseOn);
   $('btn-noise').classList.toggle('off', !noiseOn);
   $('btn-noise').title = 'Шумоподавление: ' + (NOISE_MODES[m.noiseMode] ? NOISE_MODES[m.noiseMode].label : m.noiseMode);
+  renderUserBadge();
 }
 
 /* ---------------- chat ---------------- */
@@ -454,38 +789,140 @@ async function loadMessages(channelId) {
   }
 }
 
-function renderMessages() {
+function currentMessageList() {
+  if (state.dmMode) return state.dmMessages[state.currentDMId] || [];
   const ch = currentChannel();
+  return (ch && state.messages[ch.id]) || [];
+}
+
+function msgAvatar(m) {
+  if (m.avatar) return `<div class="m-avatar"><img src="${esc(state.server + m.avatar)}" alt=""></div>`;
+  const accent = m.accent || accentFor(m.username);
+  return `<div class="m-avatar" style="background:${esc(accent)}22;color:${esc(accent)}">${esc((m.username || '?').slice(0, 1).toUpperCase())}</div>`;
+}
+
+function attachHtml(m) {
+  const items = m.attachments || [];
+  if (!items.length) return '';
+  return `<div class="m-atts">${items
+    .map((a) => {
+      const url = state.server + a.url;
+      const mime = a.mime || '';
+      if (mime.startsWith('image/')) {
+        return `<img class="m-img" src="${esc(url)}" data-full="${esc(url)}" alt="${esc(a.name)}">`;
+      }
+      if (mime.startsWith('audio/')) return `<audio class="m-audio" controls src="${esc(url)}"></audio>`;
+      if (mime.startsWith('video/')) return `<video class="m-video" controls src="${esc(url)}"></video>`;
+      return `<a class="m-file" href="${esc(url)}" target="_blank" download="${esc(a.name)}">${ic('paperclip', 'ic-sm')}${esc(a.name)}</a>`;
+    })
+    .join('')}</div>`;
+}
+
+function renderMessages() {
   const el = $('messages');
-  const arr = (ch && state.messages[ch.id]) || [];
+  const arr = currentMessageList();
   let prev = null;
-  el.innerHTML = arr
-    .map((m) => {
-      const t = new Date(m.createdAt).getTime();
-      const grouped = !!prev && prev.username === m.username && t - prev.t < 5 * 60 * 1000;
-      prev = { username: m.username, t };
-      const head = grouped
-        ? ''
-        : `<div class="m-head"><span class="m-author">${esc(m.username)}</span><span class="m-time">${fmtTime(m.createdAt)}</span></div>`;
-      return `<div class="msg ${grouped ? 'grouped' : 'first'}">
-      <div class="m-avatar" style="${avatarStyle(m.username)}">${esc((m.username || '?').slice(0, 1).toUpperCase())}</div>
+  el.innerHTML = arr.length
+    ? arr
+        .map((m) => {
+          const t = new Date(m.createdAt).getTime();
+          const grouped = !!prev && prev.username === m.username && t - prev.t < 5 * 60 * 1000;
+          prev = { username: m.username, t };
+          const head = grouped
+            ? ''
+            : `<div class="m-head"><span class="m-author">${esc(m.username)}</span><span class="m-time">${fmtTime(m.createdAt)}</span></div>`;
+          return `<div class="msg ${grouped ? 'grouped' : 'first'}" data-uid="${esc(m.userId)}">
+      ${msgAvatar(m)}
       <div class="m-body">
         ${head}
         <div class="m-text">${esc(m.content)}</div>
+        ${attachHtml(m)}
       </div>
     </div>`;
-    })
-    .join('');
+        })
+        .join('')
+    : '<div class="chat-empty">Пока пусто</div>';
+  el.querySelectorAll('.m-img').forEach((img) => {
+    img.onclick = () => openLightbox(img.dataset.full);
+  });
+  el.querySelectorAll('.msg').forEach((node) => {
+    const open = (ev) => {
+      const uid = node.dataset.uid;
+      if (uid && uid !== state.me.id && ev.target.closest('.m-avatar, .m-author')) openProfile(uid);
+    };
+    node.onclick = open;
+  });
   el.scrollTop = el.scrollHeight;
+  const input = $('chat-input');
+  if (input) {
+    const canWrite = state.dmMode || (currentChannel() && currentChannel().type === 'text' && hasPerm(PERM.SEND, currentChannel()));
+    input.disabled = !canWrite;
+    input.placeholder = canWrite ? 'Сообщение' : 'Нет права писать в этот канал';
+  }
+}
+
+function openLightbox(url) {
+  const lb = $('lightbox');
+  $('lightbox-img').src = url;
+  lb.classList.remove('hidden');
+  lb.onclick = () => lb.classList.add('hidden');
+}
+
+function renderAttachPreview() {
+  const el = $('attach-preview');
+  if (!el) return;
+  const items = state.pendingAttachments;
+  if (!items.length) {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+    return;
+  }
+  el.classList.remove('hidden');
+  el.innerHTML = items
+    .map((a, i) => `<span class="att-chip"><svg class="ic ic-sm"><use href="#i-paperclip"/></svg>${esc(a.name)}<button class="att-del" data-i="${i}" title="Убрать">✕</button></span>`)
+    .join('');
+  el.querySelectorAll('.att-del').forEach((b) => {
+    b.onclick = () => {
+      state.pendingAttachments.splice(Number(b.dataset.i), 1);
+      renderAttachPreview();
+    };
+  });
+}
+
+async function uploadFiles(files) {
+  for (const f of files) {
+    if (f.size > 25 * 1024 * 1024) {
+      toast(`«${f.name}» больше 25 МБ`);
+      continue;
+    }
+    const form = new FormData();
+    form.append('file', f);
+    try {
+      const att = await apiUpload('/api/upload', form);
+      state.pendingAttachments.push(att);
+    } catch (e) {
+      toast('Загрузка: ' + e.message);
+    }
+  }
+  renderAttachPreview();
 }
 
 function sendChat() {
   const input = $('chat-input');
-  const ch = currentChannel();
   const text = input.value.trim();
-  if (!text || !ch || ch.type !== 'text') return;
-  wsSend({ type: 'text', channelId: ch.id, content: text });
+  const atts = state.pendingAttachments.map((a) => a.id);
+  if (!text && !atts.length) return;
+  if (state.dmMode) {
+    if (!state.currentDMId) return;
+    wsSend({ type: 'dm', dmId: state.currentDMId, content: text, attachmentIds: atts });
+  } else {
+    const ch = currentChannel();
+    if (!ch || ch.type !== 'text') return;
+    wsSend({ type: 'text', channelId: ch.id, content: text, attachmentIds: atts });
+  }
   input.value = '';
+  state.pendingAttachments = [];
+  renderAttachPreview();
 }
 
 /* ---------------- guild / channel modals ---------------- */
@@ -543,7 +980,7 @@ function openJoinGuild() {
 
 function openCreateChannel() {
   const g = currentGuild();
-  if (!g || !isAdminRole(g.role)) { toast('Только админ может создавать каналы'); return; }
+  if (!g || !hasPerm(PERM.MANAGE_CH)) { toast('Нужно право «Управлять каналами»'); return; }
   openModal(`
     <h2>Новый канал</h2>
     <label>Название</label>
@@ -553,24 +990,7 @@ function openCreateChannel() {
       <option value="text">Текстовый</option>
       <option value="voice">Голосовой</option>
     </select>
-    <label>Кто может подключаться</label>
-    <select id="new-ch-connect">
-      <option value="all">Все</option>
-      <option value="admin">Только админы</option>
-      <option value="none">Никто</option>
-    </select>
-    <label>Кто может говорить (микрофон)</label>
-    <select id="new-ch-speak">
-      <option value="all">Все</option>
-      <option value="admin">Только админы</option>
-      <option value="none">Никто</option>
-    </select>
-    <label>Кто может стримить/камеру</label>
-    <select id="new-ch-stream">
-      <option value="all">Все</option>
-      <option value="admin">Только админы</option>
-      <option value="none">Никто</option>
-    </select>
+    <div class="m-note">Права доступа настраиваются после создания — шестерёнка у канала</div>
     <div class="m-actions">
       <button class="m-cancel" id="m-cancel">Отмена</button>
       <button class="primary" id="m-ok">Создать</button>
@@ -581,15 +1001,7 @@ function openCreateChannel() {
     const name = $('new-ch-name').value.trim();
     if (!name) { toast('Укажи название'); return; }
     try {
-      const ch = await api('POST', `/api/guilds/${g.id}/channels`, {
-        name,
-        type: $('new-ch-type').value,
-        permissions: {
-          connect: $('new-ch-connect').value,
-          speak: $('new-ch-speak').value,
-          stream: $('new-ch-stream').value,
-        },
-      });
+      const ch = await api('POST', `/api/guilds/${g.id}/channels`, { name, type: $('new-ch-type').value });
       const idx = g.channels.findIndex((c) => c.id === ch.id);
       if (idx >= 0) g.channels[idx] = ch; else g.channels.push(ch);
       closeModal();
@@ -602,29 +1014,39 @@ function openChannelSettings(channelId) {
   const g = currentGuild();
   const ch = g && g.channels.find((c) => c.id === channelId);
   if (!ch) return;
-  const p = ch.permissions || { connect: 'all', speak: 'all', stream: 'all' };
+  if (!hasPerm(PERM.MANAGE_CH, ch)) { toast('Нужно право «Управлять каналами»'); return; }
+  const ov = ch.overwrites || {};
+  const roleOv = ov.roles || {};
+  const roles = g.roles || [];
+  const cellState = (rid, bit) => {
+    const o = roleOv[rid] || {};
+    if ((o.deny || 0) & bit) return 'deny';
+    if ((o.allow || 0) & bit) return 'allow';
+    return 'inherit';
+  };
+  const header = `<tr><td></td>${roles.map((r) => `<th title="${esc(r.name)}">${esc(r.name)}</th>`).join('')}</tr>`;
+  const rows = PERM_LIST.map(([key, label]) => {
+    const bit = PERM[key];
+    const cells = roles
+      .map((r) => {
+        const st = cellState(r.id, bit);
+        return `<td><select class="ov-cell" data-role="${r.id}" data-perm="${key}" title="${esc(label)} — ${esc(r.name)}">
+          <option value="inherit" ${st === 'inherit' ? 'selected' : ''}>—</option>
+          <option value="allow" ${st === 'allow' ? 'selected' : ''}>✓</option>
+          <option value="deny" ${st === 'deny' ? 'selected' : ''}>✕</option>
+        </select></td>`;
+      })
+      .join('');
+    return `<tr><td class="ov-label">${label}</td>${cells}</tr>`;
+  }).join('');
+
   openModal(`
     <h2>Настройки канала «${esc(ch.name)}»</h2>
     <label>Название</label>
     <input id="cs-name" value="${esc(ch.name)}" spellcheck="false">
-    <label>Кто может подключаться</label>
-    <select id="cs-connect">
-      <option value="all" ${p.connect === 'all' ? 'selected' : ''}>Все</option>
-      <option value="admin" ${p.connect === 'admin' ? 'selected' : ''}>Только админы</option>
-      <option value="none" ${p.connect === 'none' ? 'selected' : ''}>Никто</option>
-    </select>
-    <label>Кто может говорить (микрофон)</label>
-    <select id="cs-speak">
-      <option value="all" ${p.speak === 'all' ? 'selected' : ''}>Все</option>
-      <option value="admin" ${p.speak === 'admin' ? 'selected' : ''}>Только админы</option>
-      <option value="none" ${p.speak === 'none' ? 'selected' : ''}>Никто</option>
-    </select>
-    <label>Кто может стримить/камеру</label>
-    <select id="cs-stream">
-      <option value="all" ${p.stream === 'all' ? 'selected' : ''}>Все</option>
-      <option value="admin" ${p.stream === 'admin' ? 'selected' : ''}>Только админы</option>
-      <option value="none" ${p.stream === 'none' ? 'selected' : ''}>Никто</option>
-    </select>
+    <label>Права ролей в этом канале</label>
+    <div class="ov-wrap"><table class="ov-table">${header}${rows}</table></div>
+    <div class="m-note">— как в гильдии · ✓ разрешить · ✕ запретить</div>
     <div class="m-actions">
       <button class="m-cancel danger" id="cs-del">Удалить канал</button>
       <button class="m-cancel" id="m-cancel">Отмена</button>
@@ -633,20 +1055,29 @@ function openChannelSettings(channelId) {
   `);
   $('m-cancel').onclick = closeModal;
   $('m-ok').onclick = async () => {
+    const rolesMap = {};
+    for (const r of roles) rolesMap[r.id] = { allow: 0, deny: 0 };
+    document.querySelectorAll('.ov-cell').forEach((sel) => {
+      const rid = sel.dataset.role;
+      const bit = PERM[sel.dataset.perm];
+      if (!bit || !rolesMap[rid]) return;
+      if (sel.value === 'allow') rolesMap[rid].allow |= bit;
+      else if (sel.value === 'deny') rolesMap[rid].deny |= bit;
+    });
+    for (const k of Object.keys(rolesMap)) {
+      if (!rolesMap[k].allow && !rolesMap[k].deny) delete rolesMap[k];
+    }
     try {
       const updated = await api('PATCH', `/api/channels/${ch.id}`, {
         name: $('cs-name').value.trim() || ch.name,
-        permissions: {
-          connect: $('cs-connect').value,
-          speak: $('cs-speak').value,
-          stream: $('cs-stream').value,
-        },
+        overwrites: { roles: rolesMap, members: ov.members || {} },
       });
       const idx = g.channels.findIndex((c) => c.id === updated.id);
       if (idx >= 0) g.channels[idx] = updated;
       closeModal();
       renderSidebar();
       renderMainHeader();
+      toast('Канал обновлён');
     } catch (e) { toast(e.message); }
   };
   $('cs-del').onclick = async () => {
@@ -657,6 +1088,228 @@ function openChannelSettings(channelId) {
       if (state.currentChannelId === ch.id) state.currentChannelId = null;
       closeModal();
       renderAll();
+    } catch (e) { toast(e.message); }
+  };
+}
+
+/* ---------------- роли и участники ---------------- */
+
+function rolePermsHtml(role) {
+  return PERM_LIST.map(([k, label]) =>
+    `<label class="perm-chk"><input type="checkbox" class="rp" data-rid="${role.id}" data-perm="${k}"
+      ${(role.permissions & PERM[k]) ? 'checked' : ''} ${k === 'ADMIN' && role.everyone ? 'disabled' : ''}><span>${label}</span></label>`).join('');
+}
+
+function openRoles() {
+  const g = currentGuild();
+  if (!g) return;
+  if (!canManageRoles()) { toast('Нужно право «Управлять ролями»'); return; }
+  const roles = g.roles || [];
+  openModal(`
+    <h2>Роли сервера «${esc(g.name)}»</h2>
+    <div class="roles-list">
+      ${roles
+        .map((r) => `<div class="role-card" data-rid="${r.id}">
+          <div class="role-head">
+            <input type="color" class="role-color" value="${esc(r.color || '#8a847a')}" ${r.everyone ? 'disabled' : ''}>
+            <input class="role-name" value="${esc(r.name)}" ${r.everyone ? 'disabled' : ''}>
+            ${r.everyone ? '<span class="role-tag">база</span>' : `<button class="mini role-del" data-rid="${r.id}">Удалить</button>`}
+          </div>
+          <div class="role-perms">${rolePermsHtml(r)}</div>
+        </div>`)
+        .join('')}
+    </div>
+    <div class="m-actions">
+      <button class="mini" id="btn-new-role">+ Роль</button>
+      <button class="m-cancel" id="m-cancel">Закрыть</button>
+      <button class="primary" id="m-ok">Сохранить</button>
+    </div>
+  `);
+  $('m-cancel').onclick = closeModal;
+  $('btn-new-role').onclick = async () => {
+    const name = prompt('Название роли');
+    if (!name) return;
+    try {
+      const gv = await api('POST', `/api/guilds/${g.id}/roles`, { name, color: '#7c5cff', permissions: 0 });
+      applyGuild(gv);
+      openRoles();
+    } catch (e) { toast(e.message); }
+  };
+  $('m-ok').onclick = async () => {
+    try {
+      for (const r of roles) {
+        const card = document.querySelector(`.role-card[data-rid="${r.id}"]`);
+        if (!card) continue;
+        const nameEl = card.querySelector('.role-name');
+        const colorEl = card.querySelector('.role-color');
+        let perms = 0;
+        card.querySelectorAll('.rp').forEach((cb) => {
+          if (cb.checked) perms |= PERM[cb.dataset.perm];
+        });
+        const body = { permissions: perms, color: colorEl ? colorEl.value : r.color };
+        if (!r.everyone && nameEl) body.name = nameEl.value.trim() || r.name;
+        const gv = await api('PATCH', `/api/roles/${r.id}`, body);
+        applyGuild(gv);
+      }
+      closeModal();
+      renderSidebar();
+      toast('Роли сохранены');
+    } catch (e) { toast(e.message); }
+  };
+  document.querySelectorAll('.role-del').forEach((b) => {
+    b.onclick = async (ev) => {
+      ev.stopPropagation();
+      if (!confirm('Удалить роль?')) return;
+      try {
+        const gv = await api('DELETE', `/api/roles/${b.dataset.rid}`);
+        applyGuild(gv);
+        openRoles();
+      } catch (e) { toast(e.message); }
+    };
+  });
+}
+
+function openMembers() {
+  const g = currentGuild();
+  if (!g) return;
+  const editable = canManageRoles();
+  const roles = (g.roles || []).filter((r) => !r.everyone);
+  openModal(`
+    <h2>Участники «${esc(g.name)}»</h2>
+    <div class="members-list">
+      ${(g.members || [])
+        .map((m) => `<div class="member-card" data-uid="${esc(m.userId)}">
+          ${avatarHtml(m, 'mem-avatar')}
+          <div class="member-info">
+            <div class="member-top">
+              <span class="member-name">${esc(m.username)}${m.userId === state.me.id ? ' (вы)' : ''}</span>
+              <button class="mini member-dm" data-uid="${esc(m.userId)}" ${m.userId === state.me.id ? 'disabled' : ''}>Написать</button>
+            </div>
+            ${editable
+              ? `<div class="member-roles">${roles
+                  .map((r) => `<label class="perm-chk"><input type="checkbox" class="mr" data-uid="${esc(m.userId)}" data-rid="${r.id}" ${((m.roleIds || []).includes(r.id)) ? 'checked' : ''}><span style="color:${esc(r.color || '#e3a14a')}">${esc(r.name)}</span></label>`)
+                  .join('')}</div>`
+              : `<div class="member-roles">${roles.filter((r) => (m.roleIds || []).includes(r.id)).map((r) => `<span class="role-tag">${esc(r.name)}</span>`).join('') || '<span class="role-tag">нет ролей</span>'}</div>`}
+          </div>
+        </div>`)
+        .join('')}
+    </div>
+    <div class="m-actions">
+      <button class="m-cancel" id="m-cancel">Закрыть</button>
+      ${editable ? '<button class="primary" id="m-ok">Сохранить роли</button>' : ''}
+    </div>
+  `);
+  $('m-cancel').onclick = closeModal;
+  document.querySelectorAll('.member-dm').forEach((b) => {
+    b.onclick = async () => {
+      if (!b.dataset.uid || b.disabled) return;
+      try {
+        const d = await api('POST', `/api/dms/${b.dataset.uid}`, {});
+        closeModal();
+        await refreshDMs();
+        openDM(d.id);
+      } catch (e) { toast(e.message); }
+    };
+  });
+  if (editable && $('m-ok')) {
+    $('m-ok').onclick = async () => {
+      try {
+        const map = {};
+        (g.members || []).forEach((m) => { map[m.userId] = []; });
+        document.querySelectorAll('.mr').forEach((cb) => {
+          if (cb.checked) (map[cb.dataset.uid] = map[cb.dataset.uid] || []).push(cb.dataset.rid);
+        });
+        for (const uid of Object.keys(map)) {
+          const gv = await api('PATCH', `/api/guilds/${g.id}/members/${uid}`, { roleIds: map[uid] });
+          applyGuild(gv);
+        }
+        closeModal();
+        renderSidebar();
+        toast('Роли участников сохранены');
+      } catch (e) { toast(e.message); }
+    };
+  }
+}
+
+/* ---------------- профиль ---------------- */
+
+function applyGuild(gv) {
+  if (!gv) return;
+  const idx = state.guilds.findIndex((x) => x.id === gv.id);
+  if (idx >= 0) state.guilds[idx] = gv; else state.guilds.push(gv);
+  renderAll();
+}
+
+async function openProfile(userId) {
+  let user = state.me;
+  const self = !userId || userId === state.me.id;
+  if (!self) {
+    try { user = await api('GET', `/api/users/${userId}`); } catch { toast('Профиль недоступен'); return; }
+  }
+  const accents = ['#e3a14a', '#4cc38a', '#5c8dff', '#c76bd1', '#e5484d', '#22d3ee'];
+  openModal(`
+    <h2>${self ? 'Мой профиль' : 'Профиль'}</h2>
+    <div class="profile-head">
+      <div class="profile-avatar-wrap">
+        ${avatarHtml(user, 'profile-avatar')}
+        ${self ? '<button class="mini" id="pf-upload">Загрузить</button><button class="mini" id="pf-clear">Сбросить</button>' : ''}
+      </div>
+      <div class="profile-meta">
+        <div class="profile-name">${esc(user.username)}</div>
+        <div class="profile-id">ID ${esc(user.id)}</div>
+      </div>
+    </div>
+    ${self
+      ? `<label>Акцентный цвет</label>
+        <div class="accent-row">${accents.map((c) => `<button class="accent-dot" data-color="${c}" style="background:${c}" title="${c}"></button>`).join('')}</div>
+        <label>Био</label>
+        <textarea id="pf-bio" rows="3" placeholder="Пара слов о себе">${esc(user.bio || '')}</textarea>
+        <input type="file" id="pf-file" accept="image/*" class="hidden">`
+      : `<label>Био</label><div class="profile-bio">${esc(user.bio || '—')}</div>`}
+    <div class="m-actions">
+      <button class="m-cancel" id="m-cancel">Закрыть</button>
+      ${self ? '<button class="primary" id="m-ok">Сохранить</button>' : ''}
+    </div>
+  `);
+  $('m-cancel').onclick = closeModal;
+  if (!self) return;
+
+  let accent = user.accent || '';
+  document.querySelectorAll('.accent-dot').forEach((b) => {
+    b.onclick = () => { accent = b.dataset.color; document.querySelectorAll('.accent-dot').forEach((x) => x.classList.toggle('sel', x === b)); };
+  });
+  const file = $('pf-file');
+  $('pf-upload').onclick = () => file.click();
+  file.onchange = async () => {
+    if (!file.files || !file.files[0]) return;
+    const form = new FormData();
+    form.append('file', file.files[0]);
+    try {
+      const res = await apiUpload('/api/me/avatar', form);
+      state.me.avatar = res.avatar;
+      localStorage.setItem('dl-me', JSON.stringify(state.me));
+      closeModal();
+      renderAll();
+      toast('Аватар обновлён');
+    } catch (e) { toast('Аватар: ' + e.message); }
+  };
+  $('pf-clear').onclick = async () => {
+    try {
+      await api('PATCH', '/api/me/profile', { avatar: '' });
+      state.me.avatar = '';
+      localStorage.setItem('dl-me', JSON.stringify(state.me));
+      closeModal();
+      renderAll();
+    } catch (e) { toast(e.message); }
+  };
+  $('m-ok').onclick = async () => {
+    try {
+      const updated = await api('PATCH', '/api/me/profile', { accent, bio: $('pf-bio').value.trim() });
+      state.me = { ...state.me, ...updated };
+      localStorage.setItem('dl-me', JSON.stringify(state.me));
+      closeModal();
+      renderAll();
+      toast('Профиль сохранён');
     } catch (e) { toast(e.message); }
   };
 }
@@ -1276,17 +1929,124 @@ async function joinVoice(channelId) {
   renderAll();
 }
 
-function leaveVoice() {
+function leaveVoice(silent) {
   const was = state.voice.joined;
-  wsSend({ type: 'voice_leave' });
+  if (!silent) wsSend({ type: 'voice_leave' });
   for (const id of Object.keys(state.voice.peers)) closePeer(id);
   state.voice.joined = false;
   state.voice.channelId = null;
   state.voice.participants = [];
   stopCam();
   stopScreen();
-  if (was) playSound('leave');
+  if (was && !silent) playSound('leave');
   renderAll();
+}
+
+/* ---------------- глушение всего (deafen) ---------------- */
+
+function toggleDeafen() {
+  state.deafened = !state.deafened;
+  localStorage.setItem('dl-deafen', state.deafened ? '1' : '0');
+  if (state.deafened) {
+    state.media.muted = true;
+    sendVoiceState();
+    stopCam();
+    stopScreen();
+  }
+  applyVolumes();
+  renderControls();
+  toast(state.deafened ? 'Всё заглушено' : 'Звук включён');
+}
+
+/* ---------------- саундпад ---------------- */
+
+async function loadSoundboard() {
+  const g = currentGuild();
+  if (!g) { state.soundboard = []; return; }
+  if (state.soundboards && state.soundboards[g.id]) {
+    state.soundboard = state.soundboards[g.id];
+  }
+  try {
+    const data = await api('GET', `/api/guilds/${g.id}/soundboard`);
+    state.soundboards = state.soundboards || {};
+    state.soundboards[g.id] = data.sounds || [];
+    if (currentGuild() && currentGuild().id === g.id) state.soundboard = state.soundboards[g.id];
+    if (state.soundboardOpen) renderSoundboardPanel();
+  } catch {}
+}
+
+function renderSoundboardPanel() {
+  const g = currentGuild();
+  const panel = $('modal');
+  if (!g || !panel) return;
+  const canUse = hasPerm(PERM.SOUND);
+  const sounds = state.soundboards && state.soundboards[g.id] ? state.soundboards[g.id] : state.soundboard || [];
+  const joined = state.voice.joined && state.voice.channelId;
+  panel.innerHTML = `
+    <h2>Саундпад «${esc(g.name)}»</h2>
+    <div class="sb-toolbar">
+      <label class="perm-chk"><input type="checkbox" id="sb-mute" ${state.sbMuted ? 'checked' : ''}><span>Заглушить саундпад у себя</span></label>
+      <button class="mini" id="sb-upload">${ic('upload', 'ic-sm')}Загрузить звук</button>
+      <input type="file" id="sb-file" accept="audio/*" class="hidden">
+    </div>
+    ${!joined ? '<div class="m-note">Подключись к голосовому каналу, чтобы проигрывать звуки</div>' : ''}
+    ${!canUse ? '<div class="m-note">У твоей роли нет права использовать саундпад</div>' : ''}
+    <div class="sb-grid">
+      ${sounds.length
+        ? sounds
+            .map((s) => `<div class="sb-item" data-id="${s.id}">
+              <button class="sb-play" data-id="${s.id}" ${!canUse || !joined ? 'disabled' : ''}>${ic('play', 'ic-sm')}</button>
+              <span class="sb-name">${esc(s.name)}</span>
+              <button class="sb-del" data-id="${s.id}" title="Удалить">${ic('trash', 'ic-sm')}</button>
+            </div>`)
+            .join('')
+        : '<div class="m-note">Звуков пока нет — загрузи короткий mp3/ogg/wav</div>'}
+    </div>
+    <div class="m-actions"><button class="m-cancel" id="m-cancel">Закрыть</button></div>
+  `;
+  $('m-cancel').onclick = () => { state.soundboardOpen = false; closeModal(); };
+  $('sb-mute').onchange = () => {
+    state.sbMuted = $('sb-mute').checked;
+    localStorage.setItem('dl-sb-muted', state.sbMuted ? '1' : '0');
+  };
+  const fileInput = $('sb-file');
+  $('sb-upload').onclick = () => fileInput.click();
+  fileInput.onchange = async () => {
+    if (!fileInput.files || !fileInput.files[0]) return;
+    const form = new FormData();
+    form.append('file', fileInput.files[0]);
+    form.append('name', fileInput.files[0].name.replace(/\.[^.]+$/, ''));
+    try {
+      await apiUpload(`/api/guilds/${g.id}/soundboard`, form);
+      await loadSoundboard();
+      renderSoundboardPanel();
+      toast('Звук загружен');
+    } catch (e) { toast('Загрузка звука: ' + e.message); }
+  };
+  panel.querySelectorAll('.sb-play').forEach((b) => {
+    b.onclick = () => {
+      if (!state.voice.joined) { toast('Сначала подключись к каналу'); return; }
+      wsSend({ type: 'sound_play', soundId: b.dataset.id, channelId: state.voice.channelId });
+    };
+  });
+  panel.querySelectorAll('.sb-del').forEach((b) => {
+    b.onclick = async () => {
+      try {
+        await api('DELETE', `/api/soundboard/${b.dataset.id}`);
+        await loadSoundboard();
+        renderSoundboardPanel();
+      } catch (e) { toast(e.message); }
+    };
+  });
+}
+
+function openSoundboard() {
+  const g = currentGuild();
+  if (!g) { toast('Зайди в сервер'); return; }
+  state.soundboardOpen = true;
+  openModal('<h2>Саундпад</h2>', () => { state.soundboardOpen = false; });
+  renderSoundboardPanel();
+  loadSoundboard();
 }
 
 function syncVoicePeers() {
@@ -1357,9 +2117,10 @@ function volumeFor(kind, userId) {
 }
 
 function applyVolumes() {
+  const master = state.deafened ? 0 : 1;
   for (const [key, el] of Object.entries(state.voice.audioEls)) {
     const meta = state.voice.audioMeta[key] || {};
-    const v = volumeFor(meta.kind || 'mic', meta.peerId);
+    const v = volumeFor(meta.kind || 'mic', meta.peerId) * master;
     try { el.volume = Math.max(0, Math.min(1, v)); } catch {}
   }
 }
@@ -1513,6 +2274,41 @@ function bindUI() {
   $('btn-screen').onclick = toggleScreen;
   $('btn-noise').onclick = toggleNoise;
   $('btn-settings').onclick = openDeviceSettings;
+  $('btn-deafen').onclick = toggleDeafen;
+
+  $('btn-dms').onclick = () => {
+    state.dmMode = true;
+    state.currentDMId = null;
+    state.currentChannelId = null;
+    if (state.voice.joined) leaveVoice();
+    renderSidebar();
+    renderMain();
+    renderGuildList();
+  };
+  $('btn-new-dm').onclick = openNewDM;
+  $('btn-members').onclick = openMembers;
+  $('btn-roles').onclick = openRoles;
+  $('btn-soundboard').onclick = openSoundboard;
+  $('user-avatar').onclick = () => openProfile();
+
+  $('btn-attach').onclick = () => $('file-input').click();
+  $('file-input').onchange = (e) => {
+    if (e.target.files && e.target.files.length) uploadFiles([...e.target.files]);
+    e.target.value = '';
+  };
+  const chatView = $('chat-view');
+  chatView.addEventListener('dragover', (e) => { e.preventDefault(); chatView.classList.add('dragging'); });
+  chatView.addEventListener('dragleave', () => chatView.classList.remove('dragging'));
+  chatView.addEventListener('drop', (e) => {
+    e.preventDefault();
+    chatView.classList.remove('dragging');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles([...e.dataTransfer.files]);
+  });
+  window.addEventListener('paste', (e) => {
+    const files = (e.clipboardData && e.clipboardData.files) || [];
+    if (files.length) uploadFiles([...files]);
+  });
+  window.addEventListener('focus', () => { document.title = 'Vibecord'; });
 
   $('btn-voice-join').onclick = () => {
     const ch = currentChannel();

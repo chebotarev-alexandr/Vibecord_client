@@ -103,6 +103,43 @@
       <path d="M22 21v-2a4 4 0 0 0-3-3.87"/>
       <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
     </symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24">
+      <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5Z"/>
+    </symbol>
+    <symbol id="i-image" viewBox="0 0 24 24">
+      <rect x="3" y="3" width="18" height="18" rx="2"/>
+      <circle cx="8.5" cy="8.5" r="1.5"/>
+      <path d="m21 15-5-5L5 21"/>
+    </symbol>
+    <symbol id="i-play" viewBox="0 0 24 24">
+      <path d="M6 4l14 8-14 8V4Z"/>
+    </symbol>
+    <symbol id="i-music" viewBox="0 0 24 24">
+      <path d="M9 18V5l12-2v13"/>
+      <circle cx="6" cy="18" r="3"/>
+      <circle cx="18" cy="16" r="3"/>
+    </symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24">
+      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/>
+    </symbol>
+    <symbol id="i-deaf" viewBox="0 0 24 24">
+      <path d="M3 18v-6a9 9 0 0 1 18 0v6"/>
+      <path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3v5Z"/>
+      <path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3v5Z"/>
+      <path d="M2 2l20 20"/>
+    </symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24">
+      <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+    </symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+      <path d="M17 8l-5-5-5 5"/>
+      <path d="M12 3v12"/>
+    </symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24">
+      <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+      <path d="M18.5 2.5a2.12 2.12 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5Z"/>
+    </symbol>
   </svg>
 
   <!-- LOGIN -->
@@ -130,6 +167,7 @@
   <!-- APP -->
   <div id="app-view" class="hidden">
     <div id="guild-rail">
+      <button id="btn-dms" class="rail-btn" title="Личные сообщения"><svg class="ic"><use href="#i-chat"/></svg></button>
       <div id="guild-list"></div>
       <div class="rail-sep"></div>
       <button id="btn-add-guild" class="rail-btn" title="Создать сервер"><svg class="ic"><use href="#i-plus"/></svg></button>
@@ -144,21 +182,28 @@
           <code id="invite-code">—</code>
           <button id="btn-copy-invite" class="mini" title="Скопировать код"><svg class="ic ic-sm"><use href="#i-copy"/></svg></button>
         </div>
+        <div id="guild-tools">
+          <button id="btn-members" class="mini" title="Участники и роли"><svg class="ic ic-sm"><use href="#i-users"/></svg>Участники</button>
+          <button id="btn-roles" class="mini" title="Роли и права"><svg class="ic ic-sm"><use href="#i-shield"/></svg>Роли</button>
+        </div>
       </div>
 
       <div id="channel-list"></div>
+      <div id="dm-list" class="hidden"></div>
 
       <div id="channel-actions">
         <button id="btn-add-channel" class="mini"><svg class="ic ic-sm"><use href="#i-plus"/></svg>Канал</button>
+        <button id="btn-new-dm" class="mini hidden"><svg class="ic ic-sm"><use href="#i-plus"/></svg>Диалог</button>
       </div>
 
       <div id="user-panel">
         <div class="user-row">
-          <div class="avatar" id="user-avatar"><span id="user-initial">?</span><span class="live-dot"></span></div>
+          <div class="avatar" id="user-avatar" title="Профиль"><span id="user-initial">?</span><span class="live-dot"></span></div>
           <div class="uname" id="user-name">—</div>
           <div class="uver" id="app-version"></div>
         </div>
         <div class="user-controls">
+          <button id="btn-deafen" class="ctl" title="Заглушить всё"><svg class="ic"><use href="#i-deaf"/></svg></button>
           <button id="btn-mic" class="ctl on" title="Микрофон"><svg class="ic"><use href="#i-mic"/></svg></button>
           <button id="btn-cam" class="ctl" title="Камера"><svg class="ic"><use href="#i-video"/></svg></button>
           <button id="btn-screen" class="ctl" title="Стрим экрана"><svg class="ic"><use href="#i-monitor"/></svg></button>
@@ -177,7 +222,10 @@
       <!-- TEXT -->
       <div id="chat-view" class="view hidden">
         <div id="messages"></div>
+        <div id="attach-preview" class="hidden"></div>
         <div id="chat-input-row">
+          <button id="btn-attach" class="chat-btn" title="Прикрепить файл"><svg class="ic"><use href="#i-paperclip"/></svg></button>
+          <input id="file-input" type="file" multiple class="hidden" />
           <input id="chat-input" placeholder="Сообщение" spellcheck="false" />
           <button id="btn-send" title="Отправить"><svg class="ic"><use href="#i-send"/></svg></button>
         </div>
@@ -188,6 +236,7 @@
         <div id="voice-top">
           <div class="voice-channel-name" id="voice-channel-name"></div>
           <div class="voice-actions">
+            <button id="btn-soundboard" class="mini" title="Саундпад"><svg class="ic ic-sm"><use href="#i-music"/></svg>Саундпад</button>
             <button id="btn-voice-join" class="primary"><svg class="ic"><use href="#i-phone"/></svg>Подключиться</button>
             <button id="btn-voice-leave" class="danger hidden"><svg class="ic"><use href="#i-phone-off"/></svg>Отключиться</button>
           </div>
@@ -199,6 +248,8 @@
       </div>
     </div>
   </div>
+
+  <div id="lightbox" class="hidden"><img id="lightbox-img" alt="" /><div id="lightbox-close">✕</div></div>
 
   <div id="update-banner" class="hidden"></div>
 

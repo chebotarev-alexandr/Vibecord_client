@@ -83,7 +83,26 @@ function pushUpdaterState(s) {
   } catch (e) {}
 }
 
+let updaterRef = null;
+
 function setupUpdater() {
+  ipcMain.handle('updater:state', () => updaterState);
+  ipcMain.handle('updater:check', async () => {
+    if (!updaterRef) return updaterState;
+    try {
+      await updaterRef.checkForUpdates();
+      return updaterState;
+    } catch (e) {
+      return { state: 'error', message: String((e && e.message) || e) };
+    }
+  });
+  ipcMain.handle('updater:install', () => {
+    try {
+      if (updaterRef) updaterRef.quitAndInstall();
+    } catch (e) {}
+    return true;
+  });
+
   if (!app.isPackaged) return; // в dev-режиме обновления не проверяем
   let autoUpdater;
   try {
@@ -92,6 +111,7 @@ function setupUpdater() {
     pushUpdaterState({ state: 'unsupported', message: 'electron-updater недоступен' });
     return;
   }
+  updaterRef = autoUpdater;
   autoUpdater.autoDownload = true;
   autoUpdater.autoInstallOnAppQuit = true;
 
@@ -107,22 +127,6 @@ function setupUpdater() {
     if (process.platform === 'darwin') pushUpdaterState({ state: 'unsupported', message });
     else pushUpdaterState({ state: 'error', message });
   });
-
-  ipcMain.handle('updater:check', async () => {
-    try {
-      await autoUpdater.checkForUpdates();
-      return updaterState;
-    } catch (e) {
-      return { state: 'error', message: String((e && e.message) || e) };
-    }
-  });
-  ipcMain.handle('updater:install', () => {
-    try {
-      autoUpdater.quitAndInstall();
-    } catch (e) {}
-    return true;
-  });
-  ipcMain.handle('updater:state', () => updaterState);
 
   const check = () => autoUpdater.checkForUpdates().catch(() => {});
   setTimeout(check, 4000);
