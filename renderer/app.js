@@ -149,21 +149,42 @@ async function apiUpload(path, form) {
   return data;
 }
 
-function playBlip() {
-  if (!state.notifySounds) return;
+function audioCtx() {
   try {
     const Ctx = window.AudioContext || window.webkitAudioContext;
-    const ctx = playBlip._ctx || (playBlip._ctx = new Ctx());
-    const o = ctx.createOscillator();
-    const g = ctx.createGain();
-    o.type = 'sine';
-    o.frequency.value = 880;
-    g.gain.setValueAtTime(0.0001, ctx.currentTime);
-    g.gain.exponentialRampToValueAtTime(0.1, ctx.currentTime + 0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.25);
-    o.connect(g).connect(ctx.destination);
-    o.start();
-    o.stop(ctx.currentTime + 0.26);
+    if (!playBlip._ctx) playBlip._ctx = new Ctx();
+    if (playBlip._ctx.state === 'suspended') playBlip._ctx.resume().catch(() => {});
+    return playBlip._ctx;
+  } catch { return null; }
+}
+
+function unlockAudio() {
+  audioCtx();
+  try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); } catch {}
+}
+window.addEventListener('pointerdown', unlockAudio);
+window.addEventListener('keydown', unlockAudio);
+
+// звук нового сообщения: 'channel' — один короткий тон, 'dm' — двухтональный
+function playBlip(kind) {
+  if (!state.notifySounds) return;
+  try {
+    const ctx = audioCtx();
+    if (!ctx) return;
+    const tones = kind === 'dm' ? [[988, 0], [1319, 0.09]] : [[784, 0], [1046, 0.05]];
+    for (const [freq, delay] of tones) {
+      const t0 = ctx.currentTime + delay;
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(freq, t0);
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.12, t0 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.22);
+      o.connect(g).connect(ctx.destination);
+      o.start(t0);
+      o.stop(t0 + 0.24);
+    }
   } catch {}
 }
 
@@ -230,7 +251,7 @@ async function enterApp() {
   $('app-view').classList.remove('hidden');
   $('user-name').textContent = state.me.username;
   $('user-initial').textContent = (state.me.username || '?').slice(0, 1).toUpperCase();
-  try { if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {}); } catch {}
+  unlockAudio();
   try {
     await refreshMe();
   } catch (e) {
@@ -266,6 +287,10 @@ function connectWS() {
   ws.onmessage = (ev) => {
     try { handleWS(JSON.parse(ev.data)); } catch (e) { console.error('ws handler', e); }
   };
+  ws.onopen = () => {
+    // после реконнекта подтягиваем актуальные счётчики непрочитанных
+    refreshMe().then(() => { renderGuildList(); renderSidebar(); renderControls(); }).catch(() => {});
+  };
   ws.onclose = () => {
     if (state.ws === ws) {
       setTimeout(() => { if (state.ws === ws) connectWS(); }, 1500);
@@ -289,7 +314,7 @@ function handleWS(msg) {
         renderGuildList();
         const g = currentGuild();
         const ch = g && g.channels.find((c) => c.id === msg.channelId);
-        playBlip();
+        playBlip('channel');
         notify('# ' + (ch ? ch.name : 'канал'), msg.message.username + ': ' + (msg.message.content || 'файл'));
       }
       break;
@@ -302,8 +327,8 @@ function handleWS(msg) {
         renderMessages();
         markDMRead(msg.dmId);
       } else if (!mine) {
-        playBlip();
-        notify(msg.message.username, msg.message.content || 'файл');
+        playBlip('dm');
+        notify('ЛС · ' + msg.message.username, msg.message.content || 'файл');
       }
       refreshDMs();
       break;
@@ -436,12 +461,14 @@ function selectChannel(id) {
   state.currentDMId = null;
   state.currentChannelId = id;
   const ch = currentChannel();
-  if (ch && ch.type === 'voice') {
-    renderAll();
-  } else {
-    loadMessages(id).then(() => { if (ch && ch.type === 'text') markChannelRead(id); });
-    renderAll();
-  }
+  renderAll();
+  if (ch && ch.type === 'voice') return;
+  // история грузится асинхронно — обязательно перерисовать, когда она приедет
+  loadMessages(id).then(() => {
+    if (state.currentChannelId !== id || state.dmMode) return;
+    renderMessages();
+    if (ch && ch.type === 'text') markChannelRead(id);
+  });
 }
 
 /* ---------------- rendering ---------------- */
@@ -475,7 +502,7 @@ function renderGuildList() {
   if (dmBtn) {
     dmBtn.classList.toggle('active', !!state.dmMode);
     const n = dmTotalUnread();
-    dmBtn.innerHTML = ic('chat') + (n ? '<span class="g-dot"></span>' : '');
+    dmBtn.innerHTML = ic('chat') + (n ? `<span class="rail-badge">${n > 99 ? '99+' : n}</span>` : '');
   }
 }
 
@@ -531,15 +558,34 @@ function memberRowHtml(p) {
   const icons = (p.mic ? ic('mic', 'ic-sm') : ic('mic-off', 'ic-sm off'))
     + (p.cam ? ic('video', 'ic-sm') : '')
     + (p.screen ? ic('monitor', 'ic-sm') : '');
+  const sub = you ? 'вы' : (p.bio ? p.bio : (p.mic ? 'в канале' : 'микрофон выкл'));
   const vol = you
     ? ''
     : `<input class="mem-vol" type="range" min="0" max="100" value="${Math.round(volumeFor('mic', p.userId) * 100)}" data-uid="${esc(p.userId)}" title="Громкость: ${esc(p.username)}">`;
-  return `<div class="member ${you ? 'me' : ''}" data-uid="${esc(p.userId)}">
+  const dm = you
+    ? ''
+    : `<button class="mem-dm" data-uid="${esc(p.userId)}" title="Написать в личные">${ic('chat', 'ic-sm')}</button>`;
+  return `<div class="member ${you ? 'me' : ''}" data-uid="${esc(p.userId)}" title="${esc(p.username)}${p.bio ? ' — ' + esc(p.bio) : ''}">
     ${avatarHtml(p, 'mem-avatar')}
-    <span class="mem-name">${esc(p.username)}${you ? ' (вы)' : ''}</span>
+    <span class="mem-meta">
+      <span class="mem-name">${esc(p.username)}${you ? ' (вы)' : ''}</span>
+      <span class="mem-sub">${esc(sub)}</span>
+    </span>
     <span class="mem-icons">${icons}</span>
+    ${dm}
     ${vol}
   </div>`;
+}
+
+async function startDM(userId) {
+  if (!userId || userId === state.me.id) return;
+  try {
+    const d = await api('POST', `/api/dms/${userId}`, {});
+    await refreshDMs();
+    openDM(d.id);
+  } catch (e) {
+    toast('Не удалось открыть диалог: ' + e.message);
+  }
 }
 
 function renderChannelList() {
@@ -567,19 +613,23 @@ function renderChannelList() {
       </div>`;
     })
     .join('');
-  el.querySelectorAll('.channel-row').forEach((node) => {
-    node.onclick = (ev) => {
-      const gear = ev.target && ev.target.closest ? ev.target.closest('.ch-gear') : null;
-      if (gear) {
-        openChannelSettings(gear.dataset.gear);
-        return;
-      }
-      const member = ev.target && ev.target.closest ? ev.target.closest('.member') : null;
+  // обработчик на весь блок: и строку канала, и список участников под ним
+  el.querySelectorAll('.channel-block').forEach((block) => {
+    block.onclick = (ev) => {
+      const t = ev.target;
+      const closest = (sel) => (t && t.closest ? t.closest(sel) : null);
+      const gear = closest('.ch-gear');
+      if (gear) { openChannelSettings(gear.dataset.gear); return; }
+      const dmBtn = closest('.mem-dm');
+      if (dmBtn) { ev.stopPropagation(); startDM(dmBtn.dataset.uid); return; }
+      const member = closest('.member');
       if (member) {
         const uid = member.dataset.uid;
-        if (uid && uid !== state.me.id) { openProfile(uid); return; }
+        if (uid && uid !== state.me.id) openProfile(uid);
+        return;
       }
-      selectChannel(node.dataset.cid);
+      const row = closest('.channel-row');
+      if (row) selectChannel(row.dataset.cid);
     };
   });
   el.querySelectorAll('.mem-vol').forEach((inp) => {
@@ -625,7 +675,7 @@ function dmTotalUnread() {
 }
 
 function refreshDMs() {
-  api('GET', '/api/dms')
+  return api('GET', '/api/dms')
     .then((data) => {
       state.dms = data.dms || [];
       renderDMList();
@@ -636,6 +686,9 @@ function refreshDMs() {
 }
 
 async function openDM(dmId) {
+  if (!(state.dms || []).some((d) => d.id === dmId)) {
+    try { await refreshDMs(); } catch {}
+  }
   state.dmMode = true;
   state.currentDMId = dmId;
   state.currentChannelId = null;
@@ -648,6 +701,7 @@ async function openDM(dmId) {
   } catch (e) {
     toast('Не удалось загрузить диалог: ' + e.message);
   }
+  if (state.currentDMId !== dmId || !state.dmMode) return;
   renderMessages();
   markDMRead(dmId);
 }
@@ -1276,11 +1330,15 @@ async function openProfile(userId) {
       : `<label>Био</label><div class="profile-bio">${esc(user.bio || '—')}</div>`}
     <div class="m-actions">
       <button class="m-cancel" id="m-cancel">Закрыть</button>
-      ${self ? '<button class="primary" id="m-ok">Сохранить</button>' : ''}
+      ${self ? '<button class="primary" id="m-ok">Сохранить</button>' : '<button class="primary" id="pf-dm">Написать в личные</button>'}
     </div>
   `);
   $('m-cancel').onclick = closeModal;
-  if (!self) return;
+  if (!self) {
+    const pfDm = $('pf-dm');
+    if (pfDm) pfDm.onclick = async () => { closeModal(); await startDM(userId); };
+    return;
+  }
 
   let accent = user.accent || '';
   document.querySelectorAll('.accent-dot').forEach((b) => {
@@ -1575,6 +1633,12 @@ async function openDeviceSettings() {
     <select id="dev-res">
       ${['720p', '1080p', '1440p', '4k'].map((r) => `<option value="${r}" ${state.media.screenRes === r ? 'selected' : ''}>${r}</option>`).join('')}
     </select>
+    <label>Уведомления</label>
+    <label class="perm-chk">
+      <input type="checkbox" id="dev-notify" ${state.notifySounds ? 'checked' : ''}>
+      <span>Звуковой сигнал и системное уведомление о новых сообщениях</span>
+    </label>
+    <div class="m-note"><button class="mini" id="btn-test-sound">${ic('play', 'ic-sm')}Проверить звук</button></div>
     <div class="m-note">
       <span>Обновления приходят из GitHub Releases</span>
       <button class="mini" id="btn-check-update">Проверить обновления</button>
@@ -1586,6 +1650,8 @@ async function openDeviceSettings() {
   `);
 
   $('m-cancel').onclick = closeModal;
+  const testBtn = $('btn-test-sound');
+  if (testBtn) testBtn.onclick = (ev) => { ev.stopPropagation(); playBlip('dm'); setTimeout(() => playBlip('channel'), 380); };
   const checkBtn = $('btn-check-update');
   if (checkBtn) {
     checkBtn.onclick = async (ev) => {
@@ -1608,6 +1674,8 @@ async function openDeviceSettings() {
     const outChanged = out !== state.media.outputDeviceId;
     const noiseChanged = noise !== state.media.noiseMode;
 
+    state.notifySounds = $('dev-notify') ? $('dev-notify').checked : state.notifySounds;
+    localStorage.setItem('dl-notify-sound', state.notifySounds ? '1' : '0');
     state.media.micDeviceId = mic;
     state.media.outputDeviceId = out;
     state.media.screenRes = res;
@@ -1949,8 +2017,12 @@ async function joinVoice(channelId) {
 
 function leaveVoice(silent) {
   const was = state.voice.joined;
+  const wasChannel = state.voice.channelId;
   if (!silent) wsSend({ type: 'voice_leave' });
   for (const id of Object.keys(state.voice.peers)) closePeer(id);
+  if (wasChannel && state.voice.members[wasChannel]) {
+    state.voice.members[wasChannel] = state.voice.members[wasChannel].filter((p) => p.userId !== state.me.id);
+  }
   state.voice.joined = false;
   state.voice.channelId = null;
   state.voice.participants = [];
@@ -2327,6 +2399,7 @@ function bindUI() {
   $('btn-deafen').onclick = toggleDeafen;
 
   $('btn-dms').onclick = () => {
+    refreshDMs().catch(() => {});
     state.dmMode = true;
     state.currentDMId = null;
     state.currentChannelId = null;
@@ -2363,7 +2436,7 @@ function bindUI() {
     const ch = currentChannel();
     if (ch && ch.type === 'voice') joinVoice(ch.id);
   };
-  $('btn-voice-leave').onclick = leaveVoice;
+  $('btn-voice-leave').onclick = () => leaveVoice();
 
   $('modal-backdrop').onclick = (e) => {
     if (e.target === $('modal-backdrop')) closeModal();
