@@ -44,7 +44,7 @@ function createWindow() {
     minWidth: 1000,
     minHeight: 640,
     backgroundColor: '#1e1f22',
-    title: 'Discord Lite',
+    title: 'Vibecord',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

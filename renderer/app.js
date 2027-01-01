@@ -6,6 +6,26 @@
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ic = (name, cls = '') => `<svg class="ic ${cls}"><use href="#i-${name}"/></svg>`;
+
+function hueFor(name) {
+  let h = 0;
+  for (const ch of String(name || '')) h = (h * 31 + ch.codePointAt(0)) % 360;
+  return h;
+}
+const avatarStyle = (name) => `background:hsl(${hueFor(name)} 14% 26%)`;
+
+const soundCache = {};
+function playSound(name) {
+  try {
+    let a = soundCache[name];
+    if (!a) { a = new Audio(`sounds/${name}.wav`); soundCache[name] = a; }
+    a.currentTime = 0;
+    a.volume = 0.7;
+    const p = a.play();
+    if (p && p.catch) p.catch(() => {});
+  } catch {}
+}
 
 const state = {
   server: localStorage.getItem('dl-server') || 'http://localhost:8080',
@@ -149,7 +169,7 @@ async function enterApp() {
   $('auth-view').classList.add('hidden');
   $('app-view').classList.remove('hidden');
   $('user-name').textContent = state.me.username;
-  $('user-avatar').textContent = (state.me.username || '?').slice(0, 1).toUpperCase();
+  $('user-initial').textContent = (state.me.username || '?').slice(0, 1).toUpperCase();
   try {
     await refreshMe();
   } catch (e) {
@@ -313,12 +333,14 @@ function sortedChannels(g) {
 
 function memberRowHtml(p) {
   const you = p.userId === state.me.id;
-  const icons = `${p.mic ? '🎤' : '🔇'}${p.cam ? '📷' : ''}${p.screen ? '🖥' : ''}`;
+  const icons = (p.mic ? ic('mic', 'ic-sm') : ic('mic-off', 'ic-sm off'))
+    + (p.cam ? ic('video', 'ic-sm') : '')
+    + (p.screen ? ic('monitor', 'ic-sm') : '');
   const vol = you
     ? ''
     : `<input class="mem-vol" type="range" min="0" max="100" value="${Math.round(volumeFor('mic', p.userId) * 100)}" data-uid="${esc(p.userId)}" title="Громкость: ${esc(p.username)}">`;
   return `<div class="member ${you ? 'me' : ''}">
-    <span class="mem-avatar">${esc((p.username || '?').slice(0, 1).toUpperCase())}</span>
+    <span class="mem-avatar" style="${avatarStyle(p.username)}">${esc((p.username || '?').slice(0, 1).toUpperCase())}</span>
     <span class="mem-name">${esc(p.username)}${you ? ' (вы)' : ''}</span>
     <span class="mem-icons">${icons}</span>
     ${vol}
@@ -332,7 +354,7 @@ function renderChannelList() {
   const admin = isAdminRole(g.role);
   el.innerHTML = sortedChannels(g)
     .map((c) => {
-      const icon = c.type === 'text' ? '#' : '🔊';
+      const icon = c.type === 'text' ? ic('hash') : ic('volume');
       const members = c.type === 'voice' ? (state.voice.members[c.id] || []) : [];
       const membersHtml = members.length
         ? `<div class="channel-members">${members.map(memberRowHtml).join('')}</div>`
@@ -341,7 +363,7 @@ function renderChannelList() {
         <div class="channel-row ${c.id === state.currentChannelId ? 'active' : ''}" data-cid="${c.id}">
           <span class="ch-icon">${icon}</span>
           <span class="ch-name">${esc(c.name)}</span>
-          ${admin ? `<button class="ch-gear" data-gear="${c.id}" title="Права канала">⚙</button>` : ''}
+          ${admin ? `<button class="ch-gear" data-gear="${c.id}" title="Настройки канала">${ic('gear', 'ic-sm')}</button>` : ''}
         </div>
         ${membersHtml}
       </div>`;
@@ -373,7 +395,7 @@ function renderMainHeader() {
     $('main-sub').textContent = '';
     return;
   }
-  $('main-title').textContent = (ch.type === 'text' ? '# ' : '🔊 ') + ch.name;
+  $('main-title').innerHTML = (ch.type === 'text' ? ic('hash') : ic('volume')) + `<span>${esc(ch.name)}</span>`;
   const perms = ch.permissions || {};
   const role = g ? g.role : '';
   $('main-sub').textContent = ch.type === 'voice'
@@ -411,7 +433,8 @@ function renderControls() {
   const micBtn = $('btn-mic');
   micBtn.classList.toggle('on', !m.muted);
   micBtn.classList.toggle('off', m.muted);
-  micBtn.textContent = m.muted ? '🔇' : '🎤';
+  micBtn.innerHTML = ic(m.muted ? 'mic-off' : 'mic');
+  $('user-panel').classList.toggle('in-voice', !!state.voice.joined);
   $('btn-cam').classList.toggle('on', !!m.camTrack);
   $('btn-screen').classList.toggle('on', !!m.screenTrack);
   const noiseOn = m.noiseMode && m.noiseMode !== 'off';
@@ -435,14 +458,23 @@ function renderMessages() {
   const ch = currentChannel();
   const el = $('messages');
   const arr = (ch && state.messages[ch.id]) || [];
+  let prev = null;
   el.innerHTML = arr
-    .map((m) => `<div class="msg">
-      <div class="m-avatar">${esc((m.username || '?').slice(0, 1).toUpperCase())}</div>
+    .map((m) => {
+      const t = new Date(m.createdAt).getTime();
+      const grouped = !!prev && prev.username === m.username && t - prev.t < 5 * 60 * 1000;
+      prev = { username: m.username, t };
+      const head = grouped
+        ? ''
+        : `<div class="m-head"><span class="m-author">${esc(m.username)}</span><span class="m-time">${fmtTime(m.createdAt)}</span></div>`;
+      return `<div class="msg ${grouped ? 'grouped' : 'first'}">
+      <div class="m-avatar" style="${avatarStyle(m.username)}">${esc((m.username || '?').slice(0, 1).toUpperCase())}</div>
       <div class="m-body">
-        <div class="m-head"><span class="m-author">${esc(m.username)}</span><span class="m-time">${fmtTime(m.createdAt)}</span></div>
+        ${head}
         <div class="m-text">${esc(m.content)}</div>
       </div>
-    </div>`)
+    </div>`;
+    })
     .join('');
   el.scrollTop = el.scrollHeight;
 }
@@ -594,7 +626,7 @@ function openChannelSettings(channelId) {
       <option value="none" ${p.stream === 'none' ? 'selected' : ''}>Никто</option>
     </select>
     <div class="m-actions">
-      <button class="m-cancel" id="cs-del">Удалить канал</button>
+      <button class="m-cancel danger" id="cs-del">Удалить канал</button>
       <button class="m-cancel" id="m-cancel">Отмена</button>
       <button class="primary" id="m-ok">Сохранить</button>
     </div>
@@ -813,6 +845,7 @@ async function startNoise(rawTrack, mode) {
 function toggleMute() {
   state.media.muted = !state.media.muted;
   const m = state.media;
+  playSound(m.muted ? 'mute' : 'unmute');
   if (m.rawMicTrack) m.rawMicTrack.enabled = !m.muted;
   if (m.micTrack && m.micTrack !== m.rawMicTrack) m.micTrack.enabled = !m.muted;
   sendVoiceState();
@@ -1239,10 +1272,12 @@ async function joinVoice(channelId) {
   }
   wsSend({ type: 'voice_join', channelId });
   sendVoiceState();
+  playSound('join');
   renderAll();
 }
 
 function leaveVoice() {
+  const was = state.voice.joined;
   wsSend({ type: 'voice_leave' });
   for (const id of Object.keys(state.voice.peers)) closePeer(id);
   state.voice.joined = false;
@@ -1250,6 +1285,7 @@ function leaveVoice() {
   state.voice.participants = [];
   stopCam();
   stopScreen();
+  if (was) playSound('leave');
   renderAll();
 }
 
@@ -1290,7 +1326,7 @@ function makeTile(key, label, stream, kind) {
   const fs = document.createElement('button');
   fs.className = 'tile-fs';
   fs.title = 'На весь экран';
-  fs.textContent = '⛶';
+  fs.innerHTML = ic('maximize');
   fs.onclick = (ev) => { ev.stopPropagation(); toggleTileFullscreen(div); };
   div.addEventListener('dblclick', () => toggleTileFullscreen(div));
   div.appendChild(v);
@@ -1384,7 +1420,7 @@ function renderVoiceView() {
   const ch = currentChannel();
   if (!ch || ch.type !== 'voice') return;
 
-  $('voice-channel-name').textContent = '🔊 ' + ch.name;
+  $('voice-channel-name').innerHTML = ic('volume') + `<span>${esc(ch.name)}</span>`;
 
   const joined = state.voice.joined && state.voice.channelId === ch.id;
   $('btn-voice-join').classList.toggle('hidden', joined);
@@ -1487,6 +1523,13 @@ function bindUI() {
   $('modal-backdrop').onclick = (e) => {
     if (e.target === $('modal-backdrop')) closeModal();
   };
+
+  document.addEventListener('fullscreenchange', () => {
+    document.querySelectorAll('.tile').forEach((tile) => {
+      const btn = tile.querySelector('.tile-fs');
+      if (btn) btn.innerHTML = ic(document.fullscreenElement === tile ? 'minimize' : 'maximize');
+    });
+  });
 }
 
 /* ---- автообновление ---- */
