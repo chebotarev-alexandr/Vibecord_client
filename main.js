@@ -72,6 +72,63 @@ function createWindow() {
   }
 }
 
+/* ---------------- автообновление (GitHub Releases репозитория клиента) ---------------- */
+
+let updaterState = { state: 'idle' };
+
+function pushUpdaterState(s) {
+  updaterState = s;
+  try {
+    if (win && !win.isDestroyed()) win.webContents.send('updater:state', s);
+  } catch (e) {}
+}
+
+function setupUpdater() {
+  if (!app.isPackaged) return; // в dev-режиме обновления не проверяем
+  let autoUpdater;
+  try {
+    autoUpdater = require('electron-updater').autoUpdater;
+  } catch (e) {
+    pushUpdaterState({ state: 'unsupported', message: 'electron-updater недоступен' });
+    return;
+  }
+  autoUpdater.autoDownload = true;
+  autoUpdater.autoInstallOnAppQuit = true;
+
+  autoUpdater.on('checking-for-update', () => pushUpdaterState({ state: 'checking' }));
+  autoUpdater.on('update-available', (info) => pushUpdaterState({ state: 'available', version: info.version }));
+  autoUpdater.on('update-not-available', () => pushUpdaterState({ state: 'idle' }));
+  autoUpdater.on('download-progress', (p) =>
+    pushUpdaterState({ state: 'downloading', percent: Math.round(p.percent || 0) }));
+  autoUpdater.on('update-downloaded', (info) => pushUpdaterState({ state: 'downloaded', version: info.version }));
+  autoUpdater.on('error', (err) => {
+    const message = String((err && err.message) || err);
+    // на неподписанном macOS автообновление невозможно — не пугаем пользователя
+    if (process.platform === 'darwin') pushUpdaterState({ state: 'unsupported', message });
+    else pushUpdaterState({ state: 'error', message });
+  });
+
+  ipcMain.handle('updater:check', async () => {
+    try {
+      await autoUpdater.checkForUpdates();
+      return updaterState;
+    } catch (e) {
+      return { state: 'error', message: String((e && e.message) || e) };
+    }
+  });
+  ipcMain.handle('updater:install', () => {
+    try {
+      autoUpdater.quitAndInstall();
+    } catch (e) {}
+    return true;
+  });
+  ipcMain.handle('updater:state', () => updaterState);
+
+  const check = () => autoUpdater.checkForUpdates().catch(() => {});
+  setTimeout(check, 4000);
+  setInterval(check, 30 * 60 * 1000);
+}
+
 app.whenReady().then(() => {
   registerAppProtocol();
 
@@ -113,8 +170,16 @@ app.whenReady().then(() => {
       let src = pendingScreenSource ? sources.find((s) => s.id === pendingScreenSource) : null;
       if (!src) src = sources.find((s) => s.id.startsWith('screen:')) || sources[0];
       pendingScreenSource = null;
-      if (src) callback({ video: src });
-      else callback({});
+      if (src) {
+        const payload = { video: src };
+        // Системный звук (loopback) поддерживается Electron на Windows.
+        if (process.platform === 'win32') payload.audio = 'loopback';
+        try {
+          callback(payload);
+        } catch (e) {
+          callback({ video: src });
+        }
+      } else callback({});
     } catch (e) {
       callback({});
     }
@@ -150,8 +215,10 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('app:platform', () => process.platform);
+  ipcMain.handle('app:version', () => app.getVersion());
 
   createWindow();
+  setupUpdater();
 });
 
 app.on('window-all-closed', () => {

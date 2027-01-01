@@ -1,14 +1,14 @@
 {
   "name": "discord-lite",
   "productName": "Discord Lite",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Lightweight Discord-like client: servers, text channels, voice channels with screen share, webcam and noise suppression.",
   "main": "main.js",
   "author": {
     "name": "Alexander Chebotarev",
     "email": "aleksandr-chebotarev@code-orbit.ru"
   },
-  "homepage": "https://github.com/chebotarev-alexandr/Vibecord_client",
+  "homepage": "https://github.com/chebotarev-alexandr/discord-lite",
   "license": "MIT",
   "scripts": {
     "start": "electron .",
@@ -24,10 +24,12 @@
   "build": {
     "appId": "com.discordlite.app",
     "productName": "Discord Lite",
-    "files": [
-      "main.js",
-      "preload.js",
-      "renderer/**/*"
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "chebotarev-alexandr",
+        "repo": "Vibecord_client"
+      }
     ],
     "directories": {
       "output": "dist"
@@ -52,5 +54,8 @@
       ],
       "category": "Network"
     }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

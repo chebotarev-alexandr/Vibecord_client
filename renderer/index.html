@@ -59,6 +59,7 @@
         <div class="user-row">
           <div class="avatar" id="user-avatar">?</div>
           <div class="uname" id="user-name">—</div>
+          <div class="uver" id="app-version"></div>
         </div>
         <div class="user-controls">
           <button id="btn-mic" class="ctl on" title="Микрофон (mute)">🎤</button>
@@ -95,12 +96,14 @@
           </div>
         </div>
         <div class="voice-body">
-          <div id="voice-participants"></div>
+          <div id="voice-stage"></div>
           <div id="voice-tiles"></div>
         </div>
       </div>
     </div>
   </div>
+
+  <div id="update-banner" class="hidden"></div>
 
   <div id="modal-backdrop" class="hidden">
     <div id="modal"></div>

@@ -23,10 +23,19 @@ const state = {
     channelId: null,
     joined: false,
     participants: [],
+    members: {},    // channelId -> [participants] для всех голосовых каналов (сайдбар)
     peers: {},      // userId -> peer
     audioEls: {},   // key -> audio element
+    audioMeta: {},  // key -> { peerId, kind }
     tiles: {},      // key -> tile element (kept for stable fullscreen)
   },
+  volumes: {
+    stream: Number.isFinite(Number(localStorage.getItem('dl-vol-stream')))
+      ? Number(localStorage.getItem('dl-vol-stream'))
+      : 1,
+    users: JSON.parse(localStorage.getItem('dl-vol-users') || '{}'),
+  },
+  updater: { state: 'idle' },
   media: {
     rawMicStream: null,
     rawMicTrack: null,
@@ -36,11 +45,14 @@ const state = {
     camTrack: null,
     screenStream: null,
     screenTrack: null,
+    screenAudioTrack: null,
     audioCtx: null,
     rnnoiseNode: null,
-    workletCode: null,
-    wasmBinary: null,
-    noiseSuppress: true,
+    workletCache: {},
+    wasmCache: {},
+    simd: null,
+    noiseMode: localStorage.getItem('dl-noise') || 'rnnoise',
+    lastNoiseMode: 'rnnoise',
     screenRes: localStorage.getItem('dl-res') || '1080p',
     micDeviceId: localStorage.getItem('dl-mic') || '',
     outputDeviceId: localStorage.getItem('dl-out') || '',
@@ -186,11 +198,14 @@ function handleWS(msg) {
       break;
     }
     case 'voice_update': {
+      const parts = msg.participants || [];
+      state.voice.members[msg.channelId] = parts;
       if (state.voice.channelId === msg.channelId) {
-        state.voice.participants = msg.participants || [];
+        state.voice.participants = parts;
         syncVoicePeers();
         renderVoiceView();
       }
+      renderChannelList();
       break;
     }
     case 'signal': {
@@ -296,6 +311,20 @@ function sortedChannels(g) {
   return [...g.channels].sort((a, b) => order(a) - order(b));
 }
 
+function memberRowHtml(p) {
+  const you = p.userId === state.me.id;
+  const icons = `${p.mic ? '🎤' : '🔇'}${p.cam ? '📷' : ''}${p.screen ? '🖥' : ''}`;
+  const vol = you
+    ? ''
+    : `<input class="mem-vol" type="range" min="0" max="100" value="${Math.round(volumeFor('mic', p.userId) * 100)}" data-uid="${esc(p.userId)}" title="Громкость: ${esc(p.username)}">`;
+  return `<div class="member ${you ? 'me' : ''}">
+    <span class="mem-avatar">${esc((p.username || '?').slice(0, 1).toUpperCase())}</span>
+    <span class="mem-name">${esc(p.username)}${you ? ' (вы)' : ''}</span>
+    <span class="mem-icons">${icons}</span>
+    ${vol}
+  </div>`;
+}
+
 function renderChannelList() {
   const g = currentGuild();
   const el = $('channel-list');
@@ -304,12 +333,17 @@ function renderChannelList() {
   el.innerHTML = sortedChannels(g)
     .map((c) => {
       const icon = c.type === 'text' ? '#' : '🔊';
-      const perms = c.permissions || {};
-      const badge = '';
-      return `<div class="channel-row ${c.id === state.currentChannelId ? 'active' : ''}" data-cid="${c.id}">
-        <span class="ch-icon">${icon}</span>
-        <span class="ch-name">${esc(c.name)}</span>
-        ${admin ? `<button class="ch-gear" data-gear="${c.id}" title="Права канала">⚙</button>` : ''}
+      const members = c.type === 'voice' ? (state.voice.members[c.id] || []) : [];
+      const membersHtml = members.length
+        ? `<div class="channel-members">${members.map(memberRowHtml).join('')}</div>`
+        : '';
+      return `<div class="channel-block">
+        <div class="channel-row ${c.id === state.currentChannelId ? 'active' : ''}" data-cid="${c.id}">
+          <span class="ch-icon">${icon}</span>
+          <span class="ch-name">${esc(c.name)}</span>
+          ${admin ? `<button class="ch-gear" data-gear="${c.id}" title="Права канала">⚙</button>` : ''}
+        </div>
+        ${membersHtml}
       </div>`;
     })
     .join('');
@@ -320,6 +354,13 @@ function renderChannelList() {
         return;
       }
       selectChannel(node.dataset.cid);
+    };
+  });
+  el.querySelectorAll('.mem-vol').forEach((inp) => {
+    inp.onclick = (ev) => ev.stopPropagation();
+    inp.oninput = (ev) => {
+      ev.stopPropagation();
+      setUserVolume(inp.dataset.uid, Number(inp.value) / 100);
     };
   });
 }
@@ -373,8 +414,10 @@ function renderControls() {
   micBtn.textContent = m.muted ? '🔇' : '🎤';
   $('btn-cam').classList.toggle('on', !!m.camTrack);
   $('btn-screen').classList.toggle('on', !!m.screenTrack);
-  $('btn-noise').classList.toggle('on', m.noiseSuppress);
-  $('btn-noise').classList.toggle('off', !m.noiseSuppress);
+  const noiseOn = m.noiseMode && m.noiseMode !== 'off';
+  $('btn-noise').classList.toggle('on', !!noiseOn);
+  $('btn-noise').classList.toggle('off', !noiseOn);
+  $('btn-noise').title = 'Шумоподавление: ' + (NOISE_MODES[m.noiseMode] ? NOISE_MODES[m.noiseMode].label : m.noiseMode);
 }
 
 /* ---------------- chat ---------------- */
@@ -618,7 +661,7 @@ async function ensureMic() {
 }
 
 async function reacquireMic() {
-  stopRnnoise();
+  stopNoise();
   if (state.media.rawMicTrack) {
     try { state.media.rawMicTrack.stop(); } catch {}
   }
@@ -633,18 +676,78 @@ async function reacquireMic() {
   }
 }
 
+const NOISE_MODES = {
+  off: { label: 'Выключено' },
+  rnnoise: {
+    label: 'RNNoise (нейросеть)',
+    worklet: 'vendor/rnnoise-worklet.js',
+    proc: '@sapphi-red/web-noise-suppressor/rnnoise',
+    wasm: 'vendor/rnnoise.wasm',
+    simdWasm: 'vendor/rnnoise_simd.wasm',
+  },
+  gtcrn: {
+    label: 'GTCRN (нейросеть, новее)',
+    worklet: 'vendor/gtcrn-worklet.js',
+    proc: '@sapphi-red/web-noise-suppressor/gtcrn',
+    wasm: 'vendor/gtcrn.wasm',
+  },
+  speex: {
+    label: 'Speex DSP',
+    worklet: 'vendor/speex-worklet.js',
+    proc: '@sapphi-red/web-noise-suppressor/speex',
+    wasm: 'vendor/speex.wasm',
+  },
+  gate: {
+    label: 'Noise Gate (порог)',
+    worklet: 'vendor/gate-worklet.js',
+    proc: '@sapphi-red/web-noise-suppressor/noise-gate',
+  },
+};
+
+function simdSupported() {
+  if (state.media.simd !== null) return state.media.simd;
+  try {
+    state.media.simd = WebAssembly.validate(
+      new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])
+    );
+  } catch {
+    state.media.simd = false;
+  }
+  return state.media.simd;
+}
+
+async function workletCodeFor(url) {
+  if (state.media.workletCache[url]) return state.media.workletCache[url];
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('worklet fetch failed: ' + url);
+  const code = await res.text();
+  state.media.workletCache[url] = code;
+  return code;
+}
+
+async function wasmFor(url) {
+  if (state.media.wasmCache[url]) return state.media.wasmCache[url];
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('wasm fetch failed: ' + url);
+  const buf = await res.arrayBuffer();
+  state.media.wasmCache[url] = buf;
+  return buf;
+}
+
 async function applyMicPipeline() {
   const raw = state.media.rawMicTrack;
   if (!raw) return;
-  if (state.media.noiseSuppress) {
+  const mode = state.media.noiseMode;
+  if (mode && mode !== 'off' && NOISE_MODES[mode]) {
     try {
-      await startRnnoise(raw);
+      await startNoise(raw, mode);
       return;
     } catch (e) {
-      console.warn('RNNoise недоступен, откат на встроенное шумоподавление:', e);
+      console.warn('Шумоподавление', mode, 'не поднялось, откат на встроенное:', e);
+      toast('Не удалось включить «' + NOISE_MODES[mode].label + '» — используется встроенное подавление');
     }
   }
-  stopRnnoise();
+  stopNoise();
   setSendMicTrack(raw);
 }
 
@@ -657,47 +760,41 @@ function setSendMicTrack(track) {
   }
 }
 
-function stopRnnoise() {
+function stopNoise() {
   if (state.media.audioCtx) {
     try { state.media.audioCtx.close(); } catch {}
   }
   state.media.audioCtx = null;
   state.media.rnnoiseNode = null;
+  state.media.rnnoiseSource = null;
 }
 
-async function startRnnoise(rawTrack) {
-  // tear down any previous pipeline
-  stopRnnoise();
+async function startNoise(rawTrack, mode) {
+  stopNoise();
+  const cfg = NOISE_MODES[mode];
+  if (!cfg || !cfg.worklet) throw new Error('unknown noise mode: ' + mode);
 
   const ctx = new AudioContext({ sampleRate: 48000 });
   state.media.audioCtx = ctx;
 
-  if (!state.media.workletCode) {
-    const res = await fetch('vendor/rnnoise-worklet.js');
-    if (!res.ok) throw new Error('worklet fetch failed');
-    state.media.workletCode = await res.text();
-  }
-  const blobUrl = URL.createObjectURL(new Blob([state.media.workletCode], { type: 'application/javascript' }));
+  const code = await workletCodeFor(cfg.worklet);
+  const blobUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
   await ctx.audioWorklet.addModule(blobUrl);
   URL.revokeObjectURL(blobUrl);
 
-  if (!state.media.wasmBinary) {
-    let simd = false;
-    try {
-      simd = WebAssembly.validate(
-        new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11])
-      );
-    } catch {}
-    const wr = await fetch(simd ? 'vendor/rnnoise_simd.wasm' : 'vendor/rnnoise.wasm');
-    if (!wr.ok) throw new Error('wasm fetch failed');
-    state.media.wasmBinary = await wr.arrayBuffer();
+  let processorOptions;
+  if (cfg.wasm) {
+    const wasmUrl = cfg.simdWasm && simdSupported() ? cfg.simdWasm : cfg.wasm;
+    processorOptions = { maxChannels: 1, wasmBinary: await wasmFor(wasmUrl) };
+  } else {
+    processorOptions = { maxChannels: 1, openThreshold: -45, closeThreshold: -55, holdMs: 150 };
   }
 
-  const node = new AudioWorkletNode(ctx, '@sapphi-red/web-noise-suppressor/rnnoise', {
+  const node = new AudioWorkletNode(ctx, cfg.proc, {
     numberOfInputs: 1,
     numberOfOutputs: 1,
     outputChannelCount: [1],
-    processorOptions: { maxChannels: 1, wasmBinary: state.media.wasmBinary },
+    processorOptions,
   });
 
   const source = ctx.createMediaStreamSource(new MediaStream([rawTrack]));
@@ -723,7 +820,13 @@ function toggleMute() {
 }
 
 async function toggleNoise() {
-  state.media.noiseSuppress = !state.media.noiseSuppress;
+  if (state.media.noiseMode === 'off') {
+    state.media.noiseMode = state.media.lastNoiseMode || 'rnnoise';
+  } else {
+    state.media.lastNoiseMode = state.media.noiseMode;
+    state.media.noiseMode = 'off';
+  }
+  localStorage.setItem('dl-noise', state.media.noiseMode);
   renderControls();
   if (!state.media.rawMicTrack) return;
   await applyMicPipeline();
@@ -761,10 +864,18 @@ async function openDeviceSettings() {
     <select id="dev-mic">${mkOpts(inputs, state.media.micDeviceId, 'mic')}</select>
     <label>Устройство вывода звука</label>
     <select id="dev-out">${mkOpts(outputs, state.media.outputDeviceId, 'out')}</select>
+    <label>Шумоподавление микрофона</label>
+    <select id="dev-noise">
+      ${Object.keys(NOISE_MODES).map((k) => `<option value="${k}" ${state.media.noiseMode === k ? 'selected' : ''}>${esc(NOISE_MODES[k].label)}</option>`).join('')}
+    </select>
     <label>Качество стрима экрана</label>
     <select id="dev-res">
       ${['720p', '1080p', '1440p', '4k'].map((r) => `<option value="${r}" ${state.media.screenRes === r ? 'selected' : ''}>${r}</option>`).join('')}
     </select>
+    <div class="m-note">
+      <span>Обновления приходят из GitHub Releases</span>
+      <button class="mini" id="btn-check-update">Проверить обновления</button>
+    </div>
     <div class="m-actions">
       <button class="m-cancel" id="m-cancel">Отмена</button>
       <button class="primary" id="m-ok">Применить</button>
@@ -772,25 +883,46 @@ async function openDeviceSettings() {
   `);
 
   $('m-cancel').onclick = closeModal;
+  const checkBtn = $('btn-check-update');
+  if (checkBtn) {
+    checkBtn.onclick = async (ev) => {
+      ev.stopPropagation();
+      checkBtn.textContent = 'Проверяю…';
+      try {
+        const s = await window.desktop.updater.check();
+        renderUpdater(s || { state: 'idle' });
+      } catch (e) {
+        checkBtn.textContent = 'Не удалось проверить';
+      }
+    };
+  }
   $('m-ok').onclick = async () => {
     const mic = $('dev-mic').value;
     const out = $('dev-out').value;
     const res = $('dev-res').value;
+    const noise = $('dev-noise').value;
     const micChanged = mic !== state.media.micDeviceId;
     const outChanged = out !== state.media.outputDeviceId;
+    const noiseChanged = noise !== state.media.noiseMode;
 
     state.media.micDeviceId = mic;
     state.media.outputDeviceId = out;
     state.media.screenRes = res;
+    state.media.noiseMode = noise;
     localStorage.setItem('dl-mic', mic);
     localStorage.setItem('dl-out', out);
     localStorage.setItem('dl-res', res);
+    localStorage.setItem('dl-noise', noise);
     closeModal();
 
     if (micChanged) {
       try { await reacquireMic(); } catch (e) { toast('Микрофон: ' + (e.message || e)); }
+    } else if (noiseChanged && state.media.rawMicTrack) {
+      await applyMicPipeline();
+      if (noise !== 'off') toast('Шумоподавление: ' + NOISE_MODES[noise].label);
     }
     if (outChanged) await applyOutputDevice();
+    renderControls();
     toast('Настройки применены');
   };
 }
@@ -876,13 +1008,16 @@ async function toggleScreen() {
     await window.desktop.setScreenSource(id);
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: screenConstraints(state.media.screenRes),
-      audio: false,
+      audio: true,
     });
     const track = stream.getVideoTracks()[0];
+    const audioTrack = stream.getAudioTracks()[0] || null;
     state.media.screenStream = stream;
     state.media.screenTrack = track;
+    state.media.screenAudioTrack = audioTrack;
     track.onended = () => stopScreen();
     attachLocalTrack('screen', track, stream);
+    if (audioTrack) attachLocalTrack('screenaudio', audioTrack, stream);
     sendVoiceState();
     renderAll();
   } catch (e) {
@@ -892,12 +1027,19 @@ async function toggleScreen() {
 
 function stopScreen() {
   const track = state.media.screenTrack;
-  if (!track) return;
+  const atrack = state.media.screenAudioTrack;
+  if (!track && !atrack) return;
   state.media.screenTrack = null;
+  state.media.screenAudioTrack = null;
   for (const peer of Object.values(state.voice.peers)) {
     if (peer.senders && peer.senders.screen) peer.senders.screen.replaceTrack(null).catch(() => {});
+    if (peer.senders && peer.senders.screenaudio) peer.senders.screenaudio.replaceTrack(null).catch(() => {});
   }
-  try { track.stop(); } catch {}
+  try { if (track) track.stop(); } catch {}
+  try { if (atrack) atrack.stop(); } catch {}
+  if (state.media.screenStream) {
+    state.media.screenStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+  }
   state.media.screenStream = null;
   sendVoiceState();
   renderAll();
@@ -909,6 +1051,7 @@ function stopScreen() {
 
 function localKind(track) {
   if (track === state.media.camTrack) return 'cam';
+  if (track === state.media.screenAudioTrack) return 'screenaudio';
   if (track === state.media.screenTrack) return 'screen';
   return 'mic';
 }
@@ -961,6 +1104,9 @@ function ensurePeer(peerId) {
   }
   if (m.screenTrack) {
     try { peer.senders.screen = pc.addTrack(m.screenTrack, m.screenStream); } catch (e) { console.error(e); }
+  }
+  if (m.screenAudioTrack) {
+    try { peer.senders.screenaudio = pc.addTrack(m.screenAudioTrack, m.screenStream); } catch (e) { console.error(e); }
   }
 
   pc.onicecandidate = (e) => {
@@ -1150,7 +1296,49 @@ function makeTile(key, label, stream, kind) {
   div.appendChild(v);
   div.appendChild(lbl);
   div.appendChild(fs);
+  if (kind === 'screen' && !String(key).startsWith('local:')) {
+    const vol = document.createElement('input');
+    vol.className = 'tile-vol';
+    vol.type = 'range';
+    vol.min = '0';
+    vol.max = '100';
+    vol.value = String(Math.round(state.volumes.stream * 100));
+    vol.title = 'Громкость звука стрима';
+    vol.onclick = (ev) => ev.stopPropagation();
+    vol.oninput = (ev) => { ev.stopPropagation(); setStreamVolume(Number(vol.value) / 100); };
+    vol.addEventListener('dblclick', (ev) => ev.stopPropagation());
+    div.appendChild(vol);
+  }
   return div;
+}
+
+/* ---- громкость ---- */
+
+function volumeFor(kind, userId) {
+  if (kind === 'screenaudio') return state.volumes.stream;
+  const v = state.volumes.users[userId];
+  return typeof v === 'number' && Number.isFinite(v) ? v : 1;
+}
+
+function applyVolumes() {
+  for (const [key, el] of Object.entries(state.voice.audioEls)) {
+    const meta = state.voice.audioMeta[key] || {};
+    const v = volumeFor(meta.kind || 'mic', meta.peerId);
+    try { el.volume = Math.max(0, Math.min(1, v)); } catch {}
+  }
+}
+
+function setUserVolume(userId, v) {
+  state.volumes.users[userId] = v;
+  localStorage.setItem('dl-vol-users', JSON.stringify(state.volumes.users));
+  applyVolumes();
+}
+
+function setStreamVolume(v) {
+  state.volumes.stream = v;
+  localStorage.setItem('dl-vol-stream', String(v));
+  applyVolumes();
+  document.querySelectorAll('.tile-vol').forEach((el) => { el.value = String(Math.round(v * 100)); });
 }
 
 function syncAudioElements() {
@@ -1161,7 +1349,7 @@ function syncAudioElements() {
       const t = peer.tracks[mid];
       if (!t || !t.track) continue;
       if (t.track.kind === 'audio') {
-        wanted.push({ key: peer.id + ':' + mid, track: t.track });
+        wanted.push({ key: peer.id + ':' + mid, track: t.track, kind: t.kind || 'mic', peerId: peer.id });
       }
     }
   }
@@ -1170,20 +1358,26 @@ function syncAudioElements() {
       const el = document.createElement('audio');
       el.autoplay = true;
       el.srcObject = new MediaStream([w.track]);
+      el.volume = Math.max(0, Math.min(1, volumeFor(w.kind, w.peerId)));
       if (state.media.outputDeviceId && typeof el.setSinkId === 'function') {
         el.setSinkId(state.media.outputDeviceId).catch(() => {});
       }
       cont.appendChild(el);
       state.voice.audioEls[w.key] = el;
+      state.voice.audioMeta[w.key] = { peerId: w.peerId, kind: w.kind };
       el.play().catch(() => {});
+    } else if (state.voice.audioMeta[w.key] && state.voice.audioMeta[w.key].kind !== w.kind) {
+      state.voice.audioMeta[w.key].kind = w.kind;
     }
   }
   for (const key of Object.keys(state.voice.audioEls)) {
     if (!wanted.find((w) => w.key === key)) {
       try { state.voice.audioEls[key].remove(); } catch {}
       delete state.voice.audioEls[key];
+      delete state.voice.audioMeta[key];
     }
   }
+  applyVolumes();
 }
 
 function renderVoiceView() {
@@ -1196,16 +1390,7 @@ function renderVoiceView() {
   $('btn-voice-join').classList.toggle('hidden', joined);
   $('btn-voice-leave').classList.toggle('hidden', !joined);
 
-  const partEl = $('voice-participants');
-  const parts = joined ? state.voice.participants : [];
-  partEl.innerHTML = parts
-    .map((p) => {
-      const icons = `${p.mic ? '🎤' : '🔇'}${p.cam ? '📷' : ''}${p.screen ? '🖥' : ''}`;
-      const you = p.userId === state.me.id ? ' (вы)' : '';
-      return `<div class="vp"><span>${esc(p.username)}${you}</span><span class="vp-icons">${icons}</span></div>`;
-    })
-    .join('');
-
+  const stageEl = $('voice-stage');
   const tilesEl = $('voice-tiles');
   const desired = [];
 
@@ -1243,18 +1428,24 @@ function renderVoiceView() {
     }
   }
   for (const d of desired) {
+    // экран — на сцену (вся доступная область), камеры — в полосу миниатюр
+    const target = d.kind === 'screen' ? stageEl : tilesEl;
     let el = state.voice.tiles[d.key];
     if (!el) {
       el = makeTile(d.key, d.label, d.stream, d.kind);
       state.voice.tiles[d.key] = el;
-      tilesEl.appendChild(el);
+      target.appendChild(el);
     } else {
+      if (el.parentElement !== target) target.appendChild(el);
       const lbl = el.querySelector('.tile-label');
       if (lbl && lbl.textContent !== d.label) lbl.textContent = d.label;
       const v = el.querySelector('video');
       if (v && v.srcObject !== d.stream) v.srcObject = d.stream;
     }
   }
+
+  const bodyEl = document.querySelector('.voice-body');
+  if (bodyEl) bodyEl.classList.toggle('has-stage', stageEl.children.length > 0);
 
   syncAudioElements();
 }
@@ -1298,10 +1489,44 @@ function bindUI() {
   };
 }
 
+/* ---- автообновление ---- */
+
+function renderUpdater(s) {
+  state.updater = s || { state: 'idle' };
+  const el = $('update-banner');
+  if (!el) return;
+  const st = state.updater.state;
+  if (st === 'available' || st === 'downloading' || st === 'downloaded') {
+    el.classList.remove('hidden');
+    if (st === 'downloaded') {
+      el.innerHTML = `<span>Обновление ${esc(state.updater.version || '')} готово</span><button id="btn-update-install" class="mini primary">Перезапустить</button>`;
+      const b = $('btn-update-install');
+      if (b) b.onclick = () => window.desktop.updater.install();
+    } else if (st === 'downloading') {
+      el.innerHTML = `<span>Загружается обновление… ${state.updater.percent || 0}%</span>`;
+    } else {
+      el.innerHTML = `<span>Доступно обновление ${esc(state.updater.version || '')} — скачивается…</span>`;
+    }
+  } else {
+    el.classList.add('hidden');
+    el.innerHTML = '';
+  }
+  const btn = $('btn-check-update');
+  if (btn) btn.textContent = st === 'checking' ? 'Проверяю…' : 'Проверить обновления';
+}
+
 async function boot() {
   bindUI();
   $('auth-server').value = state.server;
   $('auth-secret').value = state.secret;
+
+  if (window.desktop && window.desktop.version) {
+    window.desktop.version().then((v) => { $('app-version').textContent = 'v' + v; }).catch(() => {});
+  }
+  if (window.desktop && window.desktop.updater) {
+    window.desktop.updater.onState((s) => renderUpdater(s));
+    window.desktop.updater.state().then((s) => renderUpdater(s)).catch(() => {});
+  }
 
   if (state.token) {
     try {
