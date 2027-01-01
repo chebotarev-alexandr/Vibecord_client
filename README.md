@@ -29,6 +29,7 @@
 - **полноэкранный просмотр** чужого стрима/камеры (кнопка ⛶ или двойной клик);
 - **автообновление** из GitHub Releases этого репозитория;
 - ввод **ключа сервера** (общего секрета) на экране входа.
+- звуки входа в голосовой канал, mute/unmute и выхода из голоса (`renderer/sounds`).
 
 ## Структура
 
@@ -40,6 +41,7 @@ renderer/
   style.css
   app.js             UI, WebSocket, WebRTC, выбор устройств, полноэкранные плитки
   vendor/            rnnoise-worklet.js + rnnoise.wasm + rnnoise_simd.wasm
+  sounds/            join.wav, leave.wav, mute.wav, unmute.wav
 package.json         electron-builder конфиг и цели сборки
 .github/workflows/   сборка под Linux/macOS/Windows по тегу v*
 ```
