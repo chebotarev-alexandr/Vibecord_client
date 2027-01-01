@@ -1,7 +1,7 @@
 {
   "name": "discord-lite",
   "productName": "Discord Lite",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Lightweight Discord-like client: servers, text channels, voice channels with screen share, webcam and noise suppression.",
   "main": "main.js",
   "author": {
@@ -53,6 +53,15 @@
         "AppImage"
       ],
       "category": "Network"
+    },
+    "nsis": {
+      "artifactName": "Vibecord-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Vibecord-Portable-${version}.${ext}"
+    },
+    "appImage": {
+      "artifactName": "Vibecord-${version}-${arch}.${ext}"
     }
   },
   "dependencies": {
