@@ -872,3 +872,31 @@ select:focus-visible {
 .sb-name { flex: 1; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-del { display: flex; align-items: center; justify-content: center; width: 22px; height: 22px; background: none; border: none; color: var(--muted); cursor: pointer; }
 .sb-del:hover { color: var(--red); }
+
+/* ---- саундпад: рекомендуемые звуки ---- */
+.sb-section-head {
+  display: flex; align-items: center; justify-content: space-between;
+  margin: 14px 0 8px;
+}
+.sb-section-head > span {
+  font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+}
+.sb-link { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0; }
+.sb-link:hover { text-decoration: underline; }
+.sb-rec { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.sb-rec-item {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 12px 6px; border-radius: var(--r);
+  border: 1px solid var(--line); background: var(--bg-2);
+  color: var(--text-2); cursor: pointer;
+  transition: border-color .14s, background .14s, transform .12s var(--ease), color .14s;
+}
+.sb-rec-item:hover:not(:disabled) {
+  border-color: var(--accent); background: var(--bg-3); color: var(--text);
+  transform: translateY(-1px);
+}
+.sb-rec-item:active:not(:disabled) { transform: scale(.98); }
+.sb-rec-item:disabled { opacity: .45; cursor: default; }
+.sb-emoji { font-size: 26px; line-height: 1; }
+.sb-rec-name { font-size: 12px; text-align: center; }
+.voice-elsewhere { font-size: 12px; color: var(--muted); margin-left: 10px; font-weight: 400; }

@@ -122,6 +122,13 @@ async function api(method, path, body) {
   return data;
 }
 
+function fileUrl(path) {
+  if (!path) return '';
+  const sep = String(path).includes('?') ? '&' : '?';
+  const secret = state.secret ? sep + 'secret=' + encodeURIComponent(state.secret) : '';
+  return state.server + path + secret;
+}
+
 function wsSend(obj) {
   if (state.ws && state.ws.readyState === 1) {
     state.ws.send(JSON.stringify(obj));
@@ -330,7 +337,7 @@ function handleWS(msg) {
     case 'sound_play': {
       if (state.voice.joined && msg.channelId === state.voice.channelId && !state.sbMuted && !state.deafened) {
         try {
-          const a = new Audio(state.server + msg.sound.url);
+          const a = new Audio(fileUrl(msg.sound.url));
           a.volume = 0.85;
           a.play().catch(() => {});
         } catch {}
@@ -419,7 +426,6 @@ function selectGuild(id) {
   state.currentChannelId = null;
   state.dmMode = false;
   state.currentDMId = null;
-  if (state.voice.joined) leaveVoice();
   renderAll();
   renderDMList();
   loadSoundboard();
@@ -478,7 +484,7 @@ function accentFor(name) { return `hsl(${hueFor(name)} 55% 60%)`; }
 function avatarHtml(user, cls) {
   const name = (user && user.username) || '?';
   if (user && user.avatar) {
-    return `<span class="${cls} has-img"><img src="${esc(state.server + user.avatar)}" alt=""></span>`;
+    return `<span class="${cls} has-img"><img src="${esc(fileUrl(user.avatar))}" alt=""></span>`;
   }
   const accent = (user && user.accent) || accentFor(name);
   return `<span class="${cls}" style="background:${esc(accent)}22;color:${esc(accent)};border:1px solid ${esc(accent)}55">${esc(name.slice(0, 1).toUpperCase())}</span>`;
@@ -563,12 +569,14 @@ function renderChannelList() {
     .join('');
   el.querySelectorAll('.channel-row').forEach((node) => {
     node.onclick = (ev) => {
-      if (ev.target && ev.target.dataset && ev.target.dataset.gear) {
-        openChannelSettings(ev.target.dataset.gear);
+      const gear = ev.target && ev.target.closest ? ev.target.closest('.ch-gear') : null;
+      if (gear) {
+        openChannelSettings(gear.dataset.gear);
         return;
       }
-      if (ev.target && ev.target.closest && ev.target.closest('.member')) {
-        const uid = ev.target.closest('.member').dataset.uid;
+      const member = ev.target && ev.target.closest ? ev.target.closest('.member') : null;
+      if (member) {
+        const uid = member.dataset.uid;
         if (uid && uid !== state.me.id) { openProfile(uid); return; }
       }
       selectChannel(node.dataset.cid);
@@ -745,7 +753,7 @@ function renderUserBadge() {
   if (!el) return;
   const u = state.me || {};
   if (u.avatar) {
-    el.innerHTML = `<img src="${esc(state.server + u.avatar)}" alt=""><span class="live-dot"></span>`;
+    el.innerHTML = `<img src="${esc(fileUrl(u.avatar))}" alt=""><span class="live-dot"></span>`;
     el.style.background = '';
     el.style.color = '';
   } else if (u.accent) {
@@ -796,7 +804,7 @@ function currentMessageList() {
 }
 
 function msgAvatar(m) {
-  if (m.avatar) return `<div class="m-avatar"><img src="${esc(state.server + m.avatar)}" alt=""></div>`;
+  if (m.avatar) return `<div class="m-avatar"><img src="${esc(fileUrl(m.avatar))}" alt=""></div>`;
   const accent = m.accent || accentFor(m.username);
   return `<div class="m-avatar" style="background:${esc(accent)}22;color:${esc(accent)}">${esc((m.username || '?').slice(0, 1).toUpperCase())}</div>`;
 }
@@ -806,7 +814,7 @@ function attachHtml(m) {
   if (!items.length) return '';
   return `<div class="m-atts">${items
     .map((a) => {
-      const url = state.server + a.url;
+      const url = fileUrl(a.url);
       const mime = a.mime || '';
       if (mime.startsWith('image/')) {
         return `<img class="m-img" src="${esc(url)}" data-full="${esc(url)}" alt="${esc(a.name)}">`;
@@ -1495,12 +1503,21 @@ async function startNoise(rawTrack, mode) {
   setSendMicTrack(processed);
 }
 
+function applyMicEnabled() {
+  const m = state.media;
+  if (m.rawMicTrack) m.rawMicTrack.enabled = !m.muted;
+  if (m.micTrack && m.micTrack !== m.rawMicTrack) m.micTrack.enabled = !m.muted;
+}
+
 function toggleMute() {
+  if (state.deafened) {
+    toast('Сначала сними «Заглушить всё»');
+    return;
+  }
   state.media.muted = !state.media.muted;
   const m = state.media;
   playSound(m.muted ? 'mute' : 'unmute');
-  if (m.rawMicTrack) m.rawMicTrack.enabled = !m.muted;
-  if (m.micTrack && m.micTrack !== m.rawMicTrack) m.micTrack.enabled = !m.muted;
+  applyMicEnabled();
   sendVoiceState();
   renderControls();
 }
@@ -1915,7 +1932,8 @@ function sendVoiceState() {
 }
 
 async function joinVoice(channelId) {
-  if (state.voice.joined) leaveVoice();
+  if (state.voice.joined && state.voice.channelId === channelId) return;
+  if (state.voice.joined) leaveVoice(); // явное переключение в другой голосовой канал
   state.voice.channelId = channelId;
   state.voice.joined = true;
   try {
@@ -1945,14 +1963,17 @@ function leaveVoice(silent) {
 /* ---------------- глушение всего (deafen) ---------------- */
 
 function toggleDeafen() {
-  state.deafened = !state.deafened;
-  localStorage.setItem('dl-deafen', state.deafened ? '1' : '0');
-  if (state.deafened) {
+  if (!state.deafened) {
+    state.micBeforeDeafen = !!state.media.muted;
+    state.deafened = true;
     state.media.muted = true;
-    sendVoiceState();
-    stopCam();
-    stopScreen();
+  } else {
+    state.deafened = false;
+    state.media.muted = !!state.micBeforeDeafen; // вернуть микрофон в то состояние, что было до заглушки
   }
+  localStorage.setItem('dl-deafen', state.deafened ? '1' : '0');
+  applyMicEnabled();
+  sendVoiceState();
   applyVolumes();
   renderControls();
   toast(state.deafened ? 'Всё заглушено' : 'Звук включён');
@@ -1981,7 +2002,24 @@ function renderSoundboardPanel() {
   if (!g || !panel) return;
   const canUse = hasPerm(PERM.SOUND);
   const sounds = state.soundboards && state.soundboards[g.id] ? state.soundboards[g.id] : state.soundboard || [];
+  const builtins = sounds.filter((s) => s.builtin);
+  const custom = sounds.filter((s) => !s.builtin);
   const joined = state.voice.joined && state.voice.channelId;
+  const disabled = !canUse || !joined;
+
+  const recBtn = (s) =>
+    `<button class="sb-rec-item" data-id="${esc(s.id)}" ${disabled ? 'disabled' : ''} title="${esc(s.name)}">
+       <span class="sb-emoji">${esc(s.emoji || '🔊')}</span>
+       <span class="sb-rec-name">${esc(s.name)}</span>
+     </button>`;
+  const customRow = (s) =>
+    `<div class="sb-item" data-id="${esc(s.id)}">
+       <button class="sb-play" data-id="${esc(s.id)}" ${disabled ? 'disabled' : ''}>${ic('play', 'ic-sm')}</button>
+       <span class="sb-name">${esc(s.name)}</span>
+       <button class="sb-del" data-id="${esc(s.id)}" title="Удалить">${ic('trash', 'ic-sm')}</button>
+     </div>`;
+
+  const showAll = !!state.showAllSounds;
   panel.innerHTML = `
     <h2>Саундпад «${esc(g.name)}»</h2>
     <div class="sb-toolbar">
@@ -1991,20 +2029,22 @@ function renderSoundboardPanel() {
     </div>
     ${!joined ? '<div class="m-note">Подключись к голосовому каналу, чтобы проигрывать звуки</div>' : ''}
     ${!canUse ? '<div class="m-note">У твоей роли нет права использовать саундпад</div>' : ''}
-    <div class="sb-grid">
-      ${sounds.length
-        ? sounds
-            .map((s) => `<div class="sb-item" data-id="${s.id}">
-              <button class="sb-play" data-id="${s.id}" ${!canUse || !joined ? 'disabled' : ''}>${ic('play', 'ic-sm')}</button>
-              <span class="sb-name">${esc(s.name)}</span>
-              <button class="sb-del" data-id="${s.id}" title="Удалить">${ic('trash', 'ic-sm')}</button>
-            </div>`)
-            .join('')
-        : '<div class="m-note">Звуков пока нет — загрузи короткий mp3/ogg/wav</div>'}
+    <div class="sb-section-head">
+      <span>Рекомендуемые звуки</span>
+      <button class="sb-link" id="sb-showall">${showAll ? 'Свернуть' : 'Показать все'}</button>
     </div>
+    <div class="sb-rec">${builtins.map(recBtn).join('')}</div>
+    ${showAll
+      ? `<div class="sb-section-head"><span>Все звуки сервера</span></div>
+         <div class="sb-grid">${sounds.length ? sounds.map((s) => (s.builtin ? recBtn(s) : customRow(s))).join('') : ''}</div>`
+      : custom.length
+        ? `<div class="sb-section-head"><span>Звуки сервера</span></div>
+           <div class="sb-grid">${custom.map(customRow).join('')}</div>`
+        : '<div class="m-note">Своих звуков пока нет — загрузи короткий mp3/ogg/wav</div>'}
     <div class="m-actions"><button class="m-cancel" id="m-cancel">Закрыть</button></div>
   `;
   $('m-cancel').onclick = () => { state.soundboardOpen = false; closeModal(); };
+  $('sb-showall').onclick = () => { state.showAllSounds = !state.showAllSounds; renderSoundboardPanel(); };
   $('sb-mute').onchange = () => {
     state.sbMuted = $('sb-mute').checked;
     localStorage.setItem('dl-sb-muted', state.sbMuted ? '1' : '0');
@@ -2023,11 +2063,12 @@ function renderSoundboardPanel() {
       toast('Звук загружен');
     } catch (e) { toast('Загрузка звука: ' + e.message); }
   };
-  panel.querySelectorAll('.sb-play').forEach((b) => {
-    b.onclick = () => {
-      if (!state.voice.joined) { toast('Сначала подключись к каналу'); return; }
-      wsSend({ type: 'sound_play', soundId: b.dataset.id, channelId: state.voice.channelId });
-    };
+  const play = (id) => {
+    if (!state.voice.joined) { toast('Сначала подключись к каналу'); return; }
+    wsSend({ type: 'sound_play', soundId: id, channelId: state.voice.channelId });
+  };
+  panel.querySelectorAll('.sb-play, .sb-rec-item').forEach((b) => {
+    b.onclick = () => play(b.dataset.id);
   });
   panel.querySelectorAll('.sb-del').forEach((b) => {
     b.onclick = async () => {
@@ -2184,8 +2225,17 @@ function renderVoiceView() {
   $('voice-channel-name').innerHTML = ic('volume') + `<span>${esc(ch.name)}</span>`;
 
   const joined = state.voice.joined && state.voice.channelId === ch.id;
+  const inOther = state.voice.joined && state.voice.channelId !== ch.id;
   $('btn-voice-join').classList.toggle('hidden', joined);
   $('btn-voice-leave').classList.toggle('hidden', !joined);
+  if (inOther) {
+    const g = currentGuild();
+    const other = g && g.channels.find((c) => c.id === state.voice.channelId);
+    $('btn-voice-join').innerHTML = ic('phone') + 'Подключиться сюда';
+    const otherName = other ? other.name : 'другом канале';
+    $('voice-channel-name').innerHTML = ic('volume') + `<span>${esc(ch.name)}</span>` +
+      `<span class="voice-elsewhere">вы в голосовом: ${esc(otherName)}</span>`;
+  }
 
   const stageEl = $('voice-stage');
   const tilesEl = $('voice-tiles');
@@ -2280,7 +2330,6 @@ function bindUI() {
     state.dmMode = true;
     state.currentDMId = null;
     state.currentChannelId = null;
-    if (state.voice.joined) leaveVoice();
     renderSidebar();
     renderMain();
     renderGuildList();
