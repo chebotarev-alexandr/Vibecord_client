@@ -61,7 +61,6 @@ const state = {
     audioMeta: {},  // key -> { peerId, kind }
     tiles: {},      // key -> tile element (kept for stable fullscreen)
     speaking: {},   // userId -> bool (кто сейчас говорит)
-    speakSources: {}, // userId -> { track, source, analyser, sink, data }
     speakHold: {},  // userId -> timestamp последнего «голоса»
     speakTimer: null,
   },
@@ -1811,28 +1810,6 @@ function applyScreenParamsToAll() {
   }
 }
 
-// Аппаратный H.264 первым — меньше нагрузки на CPU при стриме игр
-function preferVideoCodec(pc) {
-  try {
-    if (!RTCRtpSender.getCapabilities) return;
-    const caps = RTCRtpSender.getCapabilities('video');
-    if (!caps || !caps.codecs || !caps.codecs.length) return;
-    const rank = (c) => {
-      const m = String(c.mimeType || '').toLowerCase();
-      if (m === 'video/h264') return 0;
-      if (m === 'video/vp8') return 1;
-      if (m === 'video/vp9') return 2;
-      return 3;
-    };
-    const sorted = [...caps.codecs].sort((a, b) => rank(a) - rank(b));
-    for (const t of pc.getTransceivers()) {
-      if (t.sender && t.sender.track && t.sender.track.kind === 'video') {
-        try { t.setCodecPreferences(sorted); } catch {}
-      }
-    }
-  } catch { /* ignore */ }
-}
-
 /* ---- живая статистика стрима ---- */
 
 function fmtRate(kbps) {
@@ -2066,7 +2043,6 @@ function ensurePeer(peerId) {
   if (m.screenAudioTrack) {
     try { peer.senders.screenaudio = pc.addTrack(m.screenAudioTrack, m.screenStream); } catch (e) { console.error(e); }
   }
-  if (m.screenTrack || m.camTrack) preferVideoCodec(pc);
   if (peer.senders.screen) configureScreenSender(peer.senders.screen);
 
   pc.onicecandidate = (e) => {
@@ -2171,10 +2147,7 @@ function attachLocalTrack(kind, track, stream) {
       } else if (peer.pc) {
         peer.senders[kind] = peer.pc.addTrack(track, stream);
       }
-      if (kind === 'screen' || kind === 'cam') {
-        preferVideoCodec(peer.pc);
-        if (kind === 'screen' && peer.senders.screen) configureScreenSender(peer.senders.screen);
-      }
+      if (kind === 'screen' && peer.senders.screen) configureScreenSender(peer.senders.screen);
     } catch (e) { console.error(e); }
   }
 }
@@ -2454,42 +2427,65 @@ function setStreamVolume(v) {
 
 /* ---------------- индикация речи участников ---------------- */
 
-function speakCtx() {
-  try {
-    if (!state.voice.speakCtx) {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      state.voice.speakCtx = new Ctx();
-    }
-    const ctx = state.voice.speakCtx;
-    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
-    return ctx;
-  } catch { return null; }
+// Уровень речи берём из статистики WebRTC (audioLevel) — не трогаем аудио-граф,
+// чтобы не сломать воспроизведение чужих дорожек.
+function markSpeaking(uid, active, now) {
+  if (active) state.voice.speakHold[uid] = now;
+  const speaking = now - (state.voice.speakHold[uid] || 0) < 380;
+  if (!!state.voice.speaking[uid] !== speaking) {
+    state.voice.speaking[uid] = speaking;
+    updateSpeakingUI();
+  }
 }
 
-function setSpeakingSource(userId, track) {
-  const cur = state.voice.speakSources[userId];
-  if (cur && cur.track === track) return;
-  if (cur) {
-    try { cur.source.disconnect(); } catch {}
-    try { cur.analyser.disconnect(); } catch {}
-    try { cur.sink.disconnect(); } catch {}
-  }
-  delete state.voice.speakSources[userId];
-  if (!track) return;
+let speakingBusy = false;
+
+async function speakingTick() {
+  if (!state.voice.joined) return;
+  if (speakingBusy) return;
+  speakingBusy = true;
+  const now = performance.now();
   try {
-    const ctx = speakCtx();
-    if (!ctx) return;
-    const source = ctx.createMediaStreamSource(new MediaStream([track]));
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 512;
-    analyser.smoothingTimeConstant = 0.3;
-    const sink = ctx.createGain();
-    sink.gain.value = 0; // звук по-прежнему идёт через <audio>, здесь только анализ
-    source.connect(analyser);
-    analyser.connect(sink);
-    sink.connect(ctx.destination);
-    state.voice.speakSources[userId] = { track, source, analyser, sink, data: new Uint8Array(analyser.fftSize) };
-  } catch (e) { /* ignore */ }
+    const ownId = state.media.micTrack ? state.media.micTrack.id : null;
+    const parts = state.voice.participants || [];
+    const micEnabled = (uid) => {
+      if (uid === state.me.id) return !state.media.muted && !state.deafened;
+      const p = parts.find((x) => x.userId === uid);
+      return !p || p.mic !== false;
+    };
+    for (const peer of Object.values(state.voice.peers)) {
+      let ownLevel = 0;
+      let peerLevel = 0;
+      const micIds = new Set();
+      for (const mid of Object.keys(peer.tracks || {})) {
+        const t = peer.tracks[mid];
+        if (t && t.track && t.kind === 'mic') micIds.add(t.track.id);
+      }
+      try {
+        const stats = await peer.pc.getStats();
+        stats.forEach((r) => {
+          if (typeof r.audioLevel !== 'number') return;
+          if (r.type === 'outbound-rtp' && r.kind === 'audio' && ownId && r.trackIdentifier === ownId) {
+            ownLevel = Math.max(ownLevel, r.audioLevel);
+          }
+          if (r.type === 'inbound-rtp' && r.kind === 'audio' && micIds.has(r.trackIdentifier)) {
+            peerLevel = Math.max(peerLevel, r.audioLevel);
+          }
+        });
+      } catch { /* ignore */ }
+      if (micEnabled(state.me.id)) markSpeaking(state.me.id, ownLevel > 0.02, now);
+      else markSpeaking(state.me.id, false, now);
+      if (micEnabled(peer.id)) markSpeaking(peer.id, peerLevel > 0.015, now);
+      else markSpeaking(peer.id, false, now);
+    }
+    // чистим тех, кто ушёл
+    const alive = new Set([state.me.id, ...Object.keys(state.voice.peers)]);
+    for (const uid of Object.keys(state.voice.speaking || {})) {
+      if (!alive.has(uid)) { delete state.voice.speaking[uid]; delete state.voice.speakHold[uid]; }
+    }
+  } finally {
+    speakingBusy = false;
+  }
 }
 
 function updateSpeakingUI() {
@@ -2505,53 +2501,14 @@ function updateSpeakingUI() {
   });
 }
 
-function speakingTick() {
-  if (!state.voice.joined) return;
-  const now = performance.now();
-  const parts = state.voice.participants || [];
-  if (state.media.micTrack) setSpeakingSource(state.me.id, state.media.micTrack);
-  const micOn = (uid) => {
-    if (uid === state.me.id) return !state.media.muted && !state.deafened;
-    const p = parts.find((x) => x.userId === uid);
-    return !p || p.mic !== false;
-  };
-  for (const uid of Object.keys(state.voice.speakSources)) {
-    const src = state.voice.speakSources[uid];
-    if (!src) continue;
-    let speaking = false;
-    if (micOn(uid)) {
-      src.analyser.getByteTimeDomainData(src.data);
-      let sum = 0;
-      for (let i = 0; i < src.data.length; i++) {
-        const v = (src.data[i] - 128) / 128;
-        sum += v * v;
-      }
-      const rms = Math.sqrt(sum / src.data.length);
-      if (rms > 0.025) state.voice.speakHold[uid] = now;
-      speaking = now - (state.voice.speakHold[uid] || 0) < 320;
-    } else {
-      state.voice.speakHold[uid] = 0;
-    }
-    if (!!state.voice.speaking[uid] !== speaking) {
-      state.voice.speaking[uid] = speaking;
-      updateSpeakingUI();
-    }
-  }
-}
-
 function startSpeakingLoop() {
   if (state.voice.speakTimer) return;
-  state.voice.speakTimer = setInterval(speakingTick, 100);
+  state.voice.speakTimer = setInterval(speakingTick, 250);
 }
 
 function stopSpeakingLoop() {
   if (state.voice.speakTimer) clearInterval(state.voice.speakTimer);
   state.voice.speakTimer = null;
-  for (const uid of Object.keys(state.voice.speakSources || {})) {
-    const cur = state.voice.speakSources[uid];
-    if (cur) { try { cur.source.disconnect(); } catch {} try { cur.analyser.disconnect(); } catch {} try { cur.sink.disconnect(); } catch {} }
-  }
-  state.voice.speakSources = {};
   state.voice.speaking = {};
   state.voice.speakHold = {};
   updateSpeakingUI();
@@ -2570,7 +2527,6 @@ function syncAudioElements() {
     }
   }
   for (const w of wanted) {
-    if (w.kind === 'mic') setSpeakingSource(w.peerId, w.track);
     if (!state.voice.audioEls[w.key]) {
       const el = document.createElement('audio');
       el.autoplay = true;
@@ -2592,14 +2548,6 @@ function syncAudioElements() {
       try { state.voice.audioEls[key].remove(); } catch {}
       delete state.voice.audioEls[key];
       delete state.voice.audioMeta[key];
-    }
-  }
-  const alive = new Set(wanted.filter((w) => w.kind === 'mic').map((w) => w.peerId));
-  alive.add(state.me.id);
-  for (const uid of Object.keys(state.voice.speakSources || {})) {
-    if (!alive.has(uid)) {
-      setSpeakingSource(uid, null);
-      state.voice.speaking[uid] = false;
     }
   }
   applyVolumes();
