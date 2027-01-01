@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self' 'unsafe-inline' app: blob: data:; connect-src * http: https: ws: wss:; media-src * blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:;" />
+  <title>Discord Lite</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- LOGIN -->
+  <div id="auth-view">
+    <div class="auth-card">
+      <div class="auth-logo">🎧</div>
+      <h1>Discord Lite</h1>
+      <div class="auth-sub">Голос, тексты, стрим экрана — свой сервер</div>
+      <label>Адрес сервера</label>
+      <input id="auth-server" value="http://localhost:8080" spellcheck="false" />
+      <label>Логин</label>
+      <input id="auth-username" autocomplete="username" spellcheck="false" />
+      <label>Пароль</label>
+      <input id="auth-password" type="password" autocomplete="current-password" />
+      <label>Ключ сервера (общий секрет)</label>
+      <input id="auth-secret" spellcheck="false" autocomplete="off" />
+      <div class="auth-actions">
+        <button id="btn-login" class="primary">Войти</button>
+        <button id="btn-register">Регистрация</button>
+      </div>
+      <div id="auth-error" class="error"></div>
+    </div>
+  </div>
+
+  <!-- APP -->
+  <div id="app-view" class="hidden">
+    <div id="guild-rail">
+      <div id="guild-list"></div>
+      <div class="rail-sep"></div>
+      <button id="btn-add-guild" class="rail-btn" title="Создать сервер">＋</button>
+      <button id="btn-join-guild" class="rail-btn" title="Войти по коду">#</button>
+    </div>
+
+    <div id="sidebar">
+      <div id="guild-header">
+        <div id="guild-name">—</div>
+        <div id="invite-box">
+          <span class="invite-label">Код:</span>
+          <code id="invite-code">—</code>
+          <button id="btn-copy-invite" class="mini">копировать</button>
+        </div>
+      </div>
+
+      <div id="channel-list"></div>
+
+      <div id="channel-actions">
+        <button id="btn-add-channel" class="mini">＋ канал</button>
+      </div>
+
+      <div id="user-panel">
+        <div class="user-row">
+          <div class="avatar" id="user-avatar">?</div>
+          <div class="uname" id="user-name">—</div>
+        </div>
+        <div class="user-controls">
+          <button id="btn-mic" class="ctl on" title="Микрофон (mute)">🎤</button>
+          <button id="btn-cam" class="ctl" title="Камера">📷</button>
+          <button id="btn-screen" class="ctl" title="Стрим экрана">🖥</button>
+          <button id="btn-noise" class="ctl on" title="Шумоподавление (RNNoise)">🌀</button>
+          <button id="btn-settings" class="ctl" title="Устройства и качество">🎛</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="main">
+      <div id="main-header">
+        <span id="main-title">—</span>
+        <span id="main-sub"></span>
+      </div>
+
+      <!-- TEXT -->
+      <div id="chat-view" class="view hidden">
+        <div id="messages"></div>
+        <div id="chat-input-row">
+          <input id="chat-input" placeholder="Написать сообщение…" spellcheck="false" />
+          <button id="btn-send">➤</button>
+        </div>
+      </div>
+
+      <!-- VOICE -->
+      <div id="voice-view" class="view hidden">
+        <div id="voice-top">
+          <div class="voice-channel-name" id="voice-channel-name"></div>
+          <div class="voice-actions">
+            <button id="btn-voice-join" class="primary">Подключиться</button>
+            <button id="btn-voice-leave" class="danger hidden">Отключиться</button>
+          </div>
+        </div>
+        <div class="voice-body">
+          <div id="voice-participants"></div>
+          <div id="voice-tiles"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="modal-backdrop" class="hidden">
+    <div id="modal"></div>
+  </div>
+  <div id="toast" class="hidden"></div>
+  <div id="audio-container"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
