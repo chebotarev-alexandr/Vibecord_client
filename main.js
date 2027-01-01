@@ -55,6 +55,16 @@ function createWindow() {
     },
   });
   win.loadURL('app://bundle/index.html');
+
+  // F12 / Ctrl+Shift+I — DevTools (для диагностики)
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const key = String(input.key || '').toLowerCase();
+    if (key === 'f12' || (input.control && input.shift && key === 'i')) {
+      win.webContents.toggleDevTools();
+      event.preventDefault();
+    }
+  });
   win.on('closed', () => { win = null; });
 
   if (process.env.DL_DEBUG) {

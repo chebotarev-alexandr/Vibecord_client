@@ -99,6 +99,18 @@ const state = {
 
 /* ---------------- utils ---------------- */
 
+/* ---------------- диагностика ---------------- */
+
+const diagLog = [];
+function diag(msg) {
+  try {
+    diagLog.push(new Date().toISOString().slice(11, 19) + ' ' + msg);
+    if (diagLog.length > 300) diagLog.shift();
+  } catch {}
+}
+window.addEventListener('error', (e) => diag('JS error: ' + (e.message || e)));
+window.addEventListener('unhandledrejection', (e) => diag('unhandled: ' + (e.reason && (e.reason.message || e.reason))));
+
 function toast(msg) {
   const t = $('toast');
   t.textContent = msg;
@@ -248,7 +260,13 @@ async function doAuth(kind) {
     localStorage.setItem('dl-me', JSON.stringify(state.me));
     await enterApp();
   } catch (e) {
-    $('auth-error').textContent = e.message || String(e);
+    const raw = e && e.message ? e.message : String(e);
+    if (raw === 'Failed to fetch' || /networkerror|load failed/i.test(raw)) {
+      $('auth-error').textContent = 'Нет связи с сервером ' + server + ' — проверьте адрес, порт (8080) и фаервол';
+      diag('auth fetch failed for ' + server);
+    } else {
+      $('auth-error').textContent = raw;
+    }
   }
 }
 
@@ -267,6 +285,10 @@ async function enterApp() {
     const d = await api('GET', '/api/ice');
     if (d.iceServers && d.iceServers.length) state.ice = d.iceServers;
   } catch {}
+  if (window.desktop && window.desktop.version) {
+    window.desktop.version().then((v) => { state.appVersion = v; }).catch(() => {});
+  }
+  diag('enter app ' + state.server + ' ice=' + JSON.stringify((state.ice || []).map((x) => x.urls)));
   connectWS();
   if (state.guilds.length && !state.currentGuildId) selectGuild(state.guilds[0].id);
   loadSoundboard();
@@ -294,15 +316,17 @@ function connectWS() {
     try { handleWS(JSON.parse(ev.data)); } catch (e) { console.error('ws handler', e); }
   };
   ws.onopen = () => {
+    diag('ws open ' + url.replace(/token=[^&]+/, 'token=***'));
     // после реконнекта подтягиваем актуальные счётчики непрочитанных
     refreshMe().then(() => { renderGuildList(); renderSidebar(); renderControls(); }).catch(() => {});
   };
-  ws.onclose = () => {
+  ws.onclose = (ev) => {
+    diag('ws close code=' + ev.code + ' reason=' + (ev.reason || '-'));
     if (state.ws === ws) {
       setTimeout(() => { if (state.ws === ws) connectWS(); }, 1500);
     }
   };
-  ws.onerror = () => {};
+  ws.onerror = () => { diag('ws error'); };
 }
 
 function handleWS(msg) {
@@ -1655,7 +1679,10 @@ async function openDeviceSettings() {
       <input type="checkbox" id="dev-notify" ${state.notifySounds ? 'checked' : ''}>
       <span>Звуковой сигнал и системное уведомление о новых сообщениях</span>
     </label>
-    <div class="m-note"><button class="mini" id="btn-test-sound">${ic('play', 'ic-sm')}Проверить звук</button></div>
+    <div class="m-note">
+      <button class="mini" id="btn-test-sound">${ic('play', 'ic-sm')}Проверить звук</button>
+      <button class="mini" id="btn-diag">Диагностика соединения</button>
+    </div>
     <div class="m-note">
       <span>Обновления приходят из GitHub Releases</span>
       <button class="mini" id="btn-check-update">Проверить обновления</button>
@@ -1669,6 +1696,8 @@ async function openDeviceSettings() {
   $('m-cancel').onclick = closeModal;
   const testBtn = $('btn-test-sound');
   if (testBtn) testBtn.onclick = (ev) => { ev.stopPropagation(); playBlip('dm'); setTimeout(() => playBlip('channel'), 380); };
+  const diagBtn = $('btn-diag');
+  if (diagBtn) diagBtn.onclick = (ev) => { ev.stopPropagation(); closeModal(); openDiagnostics(); };
   const checkBtn = $('btn-check-update');
   if (checkBtn) {
     checkBtn.onclick = async (ev) => {
@@ -2048,6 +2077,7 @@ function ensurePeer(peerId) {
   pc.onicecandidate = (e) => {
     if (e.candidate) wsSend({ type: 'signal', to: peerId, data: { candidate: e.candidate } });
   };
+  pc.onicecandidateerror = (e) => diag('ice candidate error ' + (e.errorText || e.errorCode));
   pc.ontrack = (e) => {
     const mid = e.transceiver && e.transceiver.mid != null ? String(e.transceiver.mid) : e.track.id;
     peer.tracks[mid] = { track: e.track, mid, kind: classifyTrack(peer, mid, e.track) };
@@ -2068,6 +2098,7 @@ function ensurePeer(peerId) {
     }
   };
   pc.onconnectionstatechange = () => {
+    diag('peer ' + peerId.slice(0, 6) + ' conn=' + pc.connectionState + ' ice=' + pc.iceConnectionState);
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
       closePeer(peerId);
     }
@@ -2122,6 +2153,7 @@ async function handleSignal(from, data) {
       }
     } catch (e) {
       console.error('setRemoteDescription', e);
+      diag('setRemoteDescription: ' + (e.message || e));
     }
   } else if (data.candidate) {
     if (!pc.remoteDescription || !pc.remoteDescription.type) {
@@ -2234,6 +2266,52 @@ async function loadSoundboard() {
     if (currentGuild() && currentGuild().id === g.id) state.soundboard = state.soundboards[g.id];
     if (state.soundboardOpen) renderSoundboardPanel();
   } catch {}
+}
+
+function diagnosticsText() {
+  const lines = [];
+  lines.push('Версия: ' + (state.appVersion || '?'));
+  lines.push('Платформа: ' + (navigator.platform || '?'));
+  lines.push('Сервер: ' + state.server);
+  lines.push('Секрет задан: ' + (state.secret ? 'да' : 'нет'));
+  lines.push('Токен: ' + (state.token ? 'есть' : 'нет'));
+  lines.push('WebSocket: ' + (state.ws ? ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED'][state.ws.readyState] : 'нет'));
+  lines.push('Голос: ' + (state.voice.joined ? 'подключён' : 'не подключён') + (state.voice.channelId ? ' (' + state.voice.channelId.slice(0, 6) + ')' : ''));
+  lines.push('Микрофон: ' + (state.media.micTrack ? 'трек ' + state.media.micTrack.readyState + ', enabled=' + state.media.micTrack.enabled : 'нет') + ', mute=' + state.media.muted + ', шумоподавление=' + state.media.noiseMode);
+  lines.push('Экран: ' + (state.media.screenTrack ? 'стрим ' + state.media.screenTrack.readyState + ' ' + state.media.screenTrack.contentHint : 'нет') + ', fps=' + state.media.screenFps);
+  lines.push('ICE серверы: ' + JSON.stringify((state.ice || []).map((x) => x.urls)));
+  lines.push('Пиры: ' + Object.values(state.voice.peers).map((p) => {
+    const tr = Object.keys(p.tracks || {}).map((m) => (p.tracks[m].kind || '?') + ':' + (p.tracks[m].track ? p.tracks[m].track.readyState : '-'));
+    const sd = Object.keys(p.senders || {});
+    return p.id.slice(0, 6) + ' conn=' + p.pc.connectionState + ' ice=' + p.pc.iceConnectionState + ' in=[' + tr.join(',') + '] out=[' + sd.join(',') + ']';
+  }).join(' | ') || 'нет');
+  lines.push('Аудио-элементы: ' + Object.values(state.voice.audioEls).map((e) => (e.paused ? 'paused' : 'playing') + '/' + e.readyState + '/v' + e.volume).join(', ') || 'нет');
+  lines.push('Роль в голосе: ' + (state.voice.participants || []).map((p) => p.username + (p.mic ? '+mic' : '-mic')).join(', '));
+  lines.push('--- лог ---');
+  lines.push(...diagLog.slice(-60));
+  return lines.join('\n');
+}
+
+function openDiagnostics() {
+  openModal(`
+    <h2>Диагностика</h2>
+    <textarea id="diag-text" readonly rows="16" style="width:100%;font-family:var(--mono);font-size:11px">${esc(diagnosticsText())}</textarea>
+    <div class="m-actions">
+      <button class="m-cancel" id="diag-copy">Скопировать</button>
+      <button class="m-cancel" id="m-cancel">Закрыть</button>
+    </div>
+  `);
+  $('m-cancel').onclick = closeModal;
+  $('diag-copy').onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(diagnosticsText());
+      toast('Скопировано — пришли текст в чат');
+    } catch {
+      const ta = $('diag-text');
+      ta.select();
+      try { document.execCommand('copy'); toast('Скопировано'); } catch { toast('Не удалось скопировать'); }
+    }
+  };
 }
 
 function renderSoundboardPanel() {
