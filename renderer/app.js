@@ -60,6 +60,10 @@ const state = {
     audioEls: {},   // key -> audio element
     audioMeta: {},  // key -> { peerId, kind }
     tiles: {},      // key -> tile element (kept for stable fullscreen)
+    speaking: {},   // userId -> bool (кто сейчас говорит)
+    speakSources: {}, // userId -> { track, source, analyser, sink, data }
+    speakHold: {},  // userId -> timestamp последнего «голоса»
+    speakTimer: null,
   },
   volumes: {
     stream: Number.isFinite(Number(localStorage.getItem('dl-vol-stream')))
@@ -86,6 +90,9 @@ const state = {
     noiseMode: localStorage.getItem('dl-noise') || 'rnnoise',
     lastNoiseMode: 'rnnoise',
     screenRes: localStorage.getItem('dl-res') || '1080p',
+    screenFps: localStorage.getItem('dl-fps') || '30',
+    streamHint: localStorage.getItem('dl-stream-hint') || 'motion',
+    screenStats: null,
     micDeviceId: localStorage.getItem('dl-mic') || '',
     outputDeviceId: localStorage.getItem('dl-out') || '',
   },
@@ -565,7 +572,9 @@ function memberRowHtml(p) {
   const dm = you
     ? ''
     : `<button class="mem-dm" data-uid="${esc(p.userId)}" title="Написать в личные">${ic('chat', 'ic-sm')}</button>`;
-  return `<div class="member ${you ? 'me' : ''}" data-uid="${esc(p.userId)}" title="${esc(p.username)}${p.bio ? ' — ' + esc(p.bio) : ''}">
+  const speaking = !!(state.voice.speaking && state.voice.speaking[p.userId]);
+  return `<div class="member ${you ? 'me' : ''} ${speaking ? 'speaking' : ''}" data-uid="${esc(p.userId)}" title="${esc(p.username)}${p.bio ? ' — ' + esc(p.bio) : ''}">
+    <span class="speak-dot ${speaking ? 'on' : ''}" title="Говорит"></span>
     ${avatarHtml(p, 'mem-avatar')}
     <span class="mem-meta">
       <span class="mem-name">${esc(p.username)}${you ? ' (вы)' : ''}</span>
@@ -1633,6 +1642,15 @@ async function openDeviceSettings() {
     <select id="dev-res">
       ${['720p', '1080p', '1440p', '4k'].map((r) => `<option value="${r}" ${state.media.screenRes === r ? 'selected' : ''}>${r}</option>`).join('')}
     </select>
+    <label>Частота кадров стрима</label>
+    <select id="dev-fps">
+      ${[['30', '30 кадров/с — меньше нагрузки'], ['60', '60 кадров/с — плавнее']].map(([v, l]) => `<option value="${v}" ${String(state.media.screenFps) === v ? 'selected' : ''}>${l}</option>`).join('')}
+    </select>
+    <label>Приоритет стрима</label>
+    <select id="dev-hint">
+      <option value="motion" ${state.media.streamHint === 'motion' ? 'selected' : ''}>Плавность (игры, видео)</option>
+      <option value="detail" ${state.media.streamHint === 'detail' ? 'selected' : ''}>Чёткость (текст, работа)</option>
+    </select>
     <label>Уведомления</label>
     <label class="perm-chk">
       <input type="checkbox" id="dev-notify" ${state.notifySounds ? 'checked' : ''}>
@@ -1670,6 +1688,9 @@ async function openDeviceSettings() {
     const out = $('dev-out').value;
     const res = $('dev-res').value;
     const noise = $('dev-noise').value;
+    const fps = $('dev-fps').value;
+    const hint = $('dev-hint').value;
+    const streamChanged = res !== state.media.screenRes || fps !== String(state.media.screenFps) || hint !== state.media.streamHint;
     const micChanged = mic !== state.media.micDeviceId;
     const outChanged = out !== state.media.outputDeviceId;
     const noiseChanged = noise !== state.media.noiseMode;
@@ -1679,13 +1700,24 @@ async function openDeviceSettings() {
     state.media.micDeviceId = mic;
     state.media.outputDeviceId = out;
     state.media.screenRes = res;
+    state.media.screenFps = fps;
+    state.media.streamHint = hint;
     state.media.noiseMode = noise;
+    localStorage.setItem('dl-fps', fps);
+    localStorage.setItem('dl-stream-hint', hint);
     localStorage.setItem('dl-mic', mic);
     localStorage.setItem('dl-out', out);
     localStorage.setItem('dl-res', res);
     localStorage.setItem('dl-noise', noise);
     closeModal();
 
+    if (streamChanged && state.media.screenTrack) {
+      const rate = Number(fps) || 30;
+      try { state.media.screenTrack.contentHint = hint === 'detail' ? 'detail' : 'motion'; } catch {}
+      try { await state.media.screenTrack.applyConstraints(screenConstraints(res, rate)); } catch {}
+      applyScreenParamsToAll();
+      toast(`Стрим: ${res} · ${fps} fps`);
+    }
     if (micChanged) {
       try { await reacquireMic(); } catch (e) { toast('Микрофон: ' + (e.message || e)); }
     } else if (noiseChanged && state.media.rawMicTrack) {
@@ -1733,15 +1765,160 @@ function stopCam() {
 
 /* ---- screen ---- */
 
-function screenConstraints(res) {
+function screenConstraints(res, fps) {
   const map = {
-    '720p': { width: 1280, height: 720, frameRate: 30 },
-    '1080p': { width: 1920, height: 1080, frameRate: 30 },
-    '1440p': { width: 2560, height: 1440, frameRate: 30 },
-    '4k': { width: 3840, height: 2160, frameRate: 30 },
+    '720p': { width: 1280, height: 720 },
+    '1080p': { width: 1920, height: 1080 },
+    '1440p': { width: 2560, height: 1440 },
+    '4k': { width: 3840, height: 2160 },
   };
   const c = map[res] || map['1080p'];
-  return { width: { ideal: c.width, max: c.width }, height: { ideal: c.height, max: c.height }, frameRate: { ideal: c.frameRate } };
+  const rate = Number(fps) || 30;
+  return {
+    width: { ideal: c.width, max: c.width },
+    height: { ideal: c.height, max: c.height },
+    frameRate: { ideal: rate, max: rate },
+  };
+}
+
+/* ---- параметры кодирования стрима ---- */
+
+function screenBitrate(res, fps) {
+  const base = { '720p': 3000000, '1080p': 6000000, '1440p': 11000000, '4k': 18000000 }[res] || 6000000;
+  return Math.round(base * Math.min(2, Math.max(1, (Number(fps) || 30) / 30)));
+}
+
+async function configureScreenSender(sender) {
+  if (!sender || !sender.setParameters) return;
+  try {
+    const params = sender.getParameters();
+    if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+    const fps = Number(state.media.screenFps) || 30;
+    params.encodings[0].maxBitrate = screenBitrate(state.media.screenRes, fps);
+    params.encodings[0].maxFramerate = fps;
+    try { params.encodings[0].priority = 'high'; } catch {}
+    try { params.encodings[0].networkPriority = 'high'; } catch {}
+    try {
+      params.degradationPreference = state.media.streamHint === 'detail' ? 'maintain-resolution' : 'maintain-framerate';
+    } catch {}
+    await sender.setParameters(params);
+  } catch (e) { console.warn('screen sender params', e); }
+}
+
+function applyScreenParamsToAll() {
+  for (const peer of Object.values(state.voice.peers)) {
+    if (peer.senders && peer.senders.screen) configureScreenSender(peer.senders.screen);
+  }
+}
+
+// Аппаратный H.264 первым — меньше нагрузки на CPU при стриме игр
+function preferVideoCodec(pc) {
+  try {
+    if (!RTCRtpSender.getCapabilities) return;
+    const caps = RTCRtpSender.getCapabilities('video');
+    if (!caps || !caps.codecs || !caps.codecs.length) return;
+    const rank = (c) => {
+      const m = String(c.mimeType || '').toLowerCase();
+      if (m === 'video/h264') return 0;
+      if (m === 'video/vp8') return 1;
+      if (m === 'video/vp9') return 2;
+      return 3;
+    };
+    const sorted = [...caps.codecs].sort((a, b) => rank(a) - rank(b));
+    for (const t of pc.getTransceivers()) {
+      if (t.sender && t.sender.track && t.sender.track.kind === 'video') {
+        try { t.setCodecPreferences(sorted); } catch {}
+      }
+    }
+  } catch { /* ignore */ }
+}
+
+/* ---- живая статистика стрима ---- */
+
+function fmtRate(kbps) {
+  if (!kbps) return '';
+  return kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Мбит/с' : kbps + ' кбит/с';
+}
+
+async function pollStreamStats() {
+  const tiles = state.voice.tiles || {};
+  const hasScreen = Object.keys(tiles).some((k) => {
+    const el = tiles[k];
+    return el && el.querySelector && el.classList.contains('kind-screen');
+  });
+  if (!hasScreen) return;
+  let senderInfo = null;
+  const inbound = {};
+  for (const peer of Object.values(state.voice.peers)) {
+    try {
+      const report = await peer.pc.getStats();
+      report.forEach((r) => {
+        if (r.type === 'outbound-rtp' && r.kind === 'video' && peer.senders && peer.senders.screen) {
+          const prev = peer._outPrev;
+          let kbps = 0;
+          if (prev && r.bytesSent >= prev.bytesSent) {
+            const dt = (r.timestamp - prev.timestamp) / 1000;
+            if (dt > 0.2) kbps = Math.round(((r.bytesSent - prev.bytesSent) * 8) / dt / 1000);
+          }
+          peer._outPrev = { bytesSent: r.bytesSent, timestamp: r.timestamp };
+          senderInfo = {
+            fps: Math.round(r.framesPerSecond || 0),
+            kbps: kbps || (senderInfo ? senderInfo.kbps : 0),
+            w: r.frameWidth || 0,
+            h: r.frameHeight || 0,
+            limited: r.qualityLimitationReason || '',
+          };
+        }
+        if (r.type === 'inbound-rtp' && r.kind === 'video') {
+          inbound[peer.id] = {
+            fps: Math.round(r.framesPerSecond || 0),
+            w: r.frameWidth || 0,
+            h: r.frameHeight || 0,
+            limited: r.qualityLimitationReason || '',
+          };
+        }
+      });
+    } catch {}
+  }
+  state.media.screenStats = senderInfo;
+  state.voice.inboundStats = inbound;
+  renderStreamStats();
+  warnCpuLimit(senderInfo);
+}
+
+function renderStreamStats() {
+  const tiles = state.voice.tiles || {};
+  const sender = state.media.screenStats;
+  const inbound = state.voice.inboundStats || {};
+  for (const key of Object.keys(tiles)) {
+    const el = tiles[key];
+    if (!el || !el.classList.contains('kind-screen')) continue;
+    let label = el.querySelector('.tile-stats');
+    if (!label) continue;
+    if (key === 'local:screen') {
+      if (!sender) { label.textContent = ''; continue; }
+      const lim = sender.limited === 'cpu' ? ' · ⚠ CPU' : sender.limited === 'bandwidth' ? ' · ⚠ сеть' : '';
+      label.textContent = `${sender.w || '—'}×${sender.h || '—'} · ${sender.fps} fps · ${fmtRate(sender.kbps)}${lim}`;
+    } else {
+      const pid = key.split(':')[0];
+      const st = inbound[pid];
+      label.textContent = st ? `${st.w || '—'}×${st.h || '—'} · ${st.fps} fps` : '';
+    }
+  }
+}
+
+function warnCpuLimit(info) {
+  if (!info || info.limited !== 'cpu') { warnCpuLimit._n = 0; return; }
+  warnCpuLimit._n = (warnCpuLimit._n || 0) + 1;
+  if (warnCpuLimit._n === 3 && Date.now() - (warnCpuLimit._t || 0) > 30000) {
+    warnCpuLimit._t = Date.now();
+    toast('Стрим упирается в CPU: снизьте разрешение или частоту кадров в настройках');
+  }
+}
+
+function startStatsLoop() {
+  if (state.voice.statsTimer) return;
+  state.voice.statsTimer = setInterval(pollStreamStats, 1500);
 }
 
 function pickScreenSource() {
@@ -1777,8 +1954,9 @@ async function toggleScreen() {
     const id = await pickScreenSource();
     if (!id) return;
     await window.desktop.setScreenSource(id);
+    const fps = Number(state.media.screenFps) || 30;
     const stream = await navigator.mediaDevices.getDisplayMedia({
-      video: screenConstraints(state.media.screenRes),
+      video: screenConstraints(state.media.screenRes, fps),
       audio: true,
     });
     const track = stream.getVideoTracks()[0];
@@ -1787,8 +1965,14 @@ async function toggleScreen() {
     state.media.screenTrack = track;
     state.media.screenAudioTrack = audioTrack;
     track.onended = () => stopScreen();
+    // плавность: 'motion' даёт приоритет частоте кадров, 'detail' — чёткости
+    try { track.contentHint = state.media.streamHint === 'detail' ? 'detail' : 'motion'; } catch {}
+    try { await track.applyConstraints({ frameRate: { ideal: fps, max: fps } }); } catch {}
+    try { if (window.desktop.setStreaming) window.desktop.setStreaming(true); } catch {}
     attachLocalTrack('screen', track, stream);
     if (audioTrack) attachLocalTrack('screenaudio', audioTrack, stream);
+    applyScreenParamsToAll();
+    startStatsLoop();
     sendVoiceState();
     renderAll();
   } catch (e) {
@@ -1812,6 +1996,9 @@ function stopScreen() {
     state.media.screenStream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
   }
   state.media.screenStream = null;
+  state.media.screenStats = null;
+  try { if (window.desktop.setStreaming) window.desktop.setStreaming(false); } catch {}
+  renderStreamStats();
   sendVoiceState();
   renderAll();
 }
@@ -1879,6 +2066,8 @@ function ensurePeer(peerId) {
   if (m.screenAudioTrack) {
     try { peer.senders.screenaudio = pc.addTrack(m.screenAudioTrack, m.screenStream); } catch (e) { console.error(e); }
   }
+  if (m.screenTrack || m.camTrack) preferVideoCodec(pc);
+  if (peer.senders.screen) configureScreenSender(peer.senders.screen);
 
   pc.onicecandidate = (e) => {
     if (e.candidate) wsSend({ type: 'signal', to: peerId, data: { candidate: e.candidate } });
@@ -1982,6 +2171,10 @@ function attachLocalTrack(kind, track, stream) {
       } else if (peer.pc) {
         peer.senders[kind] = peer.pc.addTrack(track, stream);
       }
+      if (kind === 'screen' || kind === 'cam') {
+        preferVideoCodec(peer.pc);
+        if (kind === 'screen' && peer.senders.screen) configureScreenSender(peer.senders.screen);
+      }
     } catch (e) { console.error(e); }
   }
 }
@@ -2012,6 +2205,7 @@ async function joinVoice(channelId) {
   wsSend({ type: 'voice_join', channelId });
   sendVoiceState();
   playSound('join');
+  startSpeakingLoop();
   renderAll();
 }
 
@@ -2028,6 +2222,7 @@ function leaveVoice(silent) {
   state.voice.participants = [];
   stopCam();
   stopScreen();
+  stopSpeakingLoop();
   if (was && !silent) playSound('leave');
   renderAll();
 }
@@ -2188,6 +2383,7 @@ function makeTile(key, label, stream, kind) {
   const div = document.createElement('div');
   div.className = 'tile' + (kind === 'screen' ? ' kind-screen' : '');
   div.dataset.key = key;
+  div.dataset.uid = String(key).split(':')[0];
   const v = document.createElement('video');
   v.autoplay = true;
   v.playsInline = true;
@@ -2196,6 +2392,11 @@ function makeTile(key, label, stream, kind) {
   const lbl = document.createElement('div');
   lbl.className = 'tile-label';
   lbl.textContent = label;
+  if (kind === 'screen') {
+    const st = document.createElement('div');
+    st.className = 'tile-stats';
+    div.appendChild(st);
+  }
   const fs = document.createElement('button');
   fs.className = 'tile-fs';
   fs.title = 'На весь экран';
@@ -2251,6 +2452,111 @@ function setStreamVolume(v) {
   document.querySelectorAll('.tile-vol').forEach((el) => { el.value = String(Math.round(v * 100)); });
 }
 
+/* ---------------- индикация речи участников ---------------- */
+
+function speakCtx() {
+  try {
+    if (!state.voice.speakCtx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      state.voice.speakCtx = new Ctx();
+    }
+    const ctx = state.voice.speakCtx;
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return ctx;
+  } catch { return null; }
+}
+
+function setSpeakingSource(userId, track) {
+  const cur = state.voice.speakSources[userId];
+  if (cur && cur.track === track) return;
+  if (cur) {
+    try { cur.source.disconnect(); } catch {}
+    try { cur.analyser.disconnect(); } catch {}
+    try { cur.sink.disconnect(); } catch {}
+  }
+  delete state.voice.speakSources[userId];
+  if (!track) return;
+  try {
+    const ctx = speakCtx();
+    if (!ctx) return;
+    const source = ctx.createMediaStreamSource(new MediaStream([track]));
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.3;
+    const sink = ctx.createGain();
+    sink.gain.value = 0; // звук по-прежнему идёт через <audio>, здесь только анализ
+    source.connect(analyser);
+    analyser.connect(sink);
+    sink.connect(ctx.destination);
+    state.voice.speakSources[userId] = { track, source, analyser, sink, data: new Uint8Array(analyser.fftSize) };
+  } catch (e) { /* ignore */ }
+}
+
+function updateSpeakingUI() {
+  const speaking = state.voice.speaking || {};
+  document.querySelectorAll('.member[data-uid]').forEach((el) => {
+    const on = !!speaking[el.dataset.uid];
+    el.classList.toggle('speaking', on);
+    const dot = el.querySelector('.speak-dot');
+    if (dot) dot.classList.toggle('on', on);
+  });
+  document.querySelectorAll('.tile[data-uid]').forEach((el) => {
+    el.classList.toggle('speaking', !!speaking[el.dataset.uid]);
+  });
+}
+
+function speakingTick() {
+  if (!state.voice.joined) return;
+  const now = performance.now();
+  const parts = state.voice.participants || [];
+  if (state.media.micTrack) setSpeakingSource(state.me.id, state.media.micTrack);
+  const micOn = (uid) => {
+    if (uid === state.me.id) return !state.media.muted && !state.deafened;
+    const p = parts.find((x) => x.userId === uid);
+    return !p || p.mic !== false;
+  };
+  for (const uid of Object.keys(state.voice.speakSources)) {
+    const src = state.voice.speakSources[uid];
+    if (!src) continue;
+    let speaking = false;
+    if (micOn(uid)) {
+      src.analyser.getByteTimeDomainData(src.data);
+      let sum = 0;
+      for (let i = 0; i < src.data.length; i++) {
+        const v = (src.data[i] - 128) / 128;
+        sum += v * v;
+      }
+      const rms = Math.sqrt(sum / src.data.length);
+      if (rms > 0.025) state.voice.speakHold[uid] = now;
+      speaking = now - (state.voice.speakHold[uid] || 0) < 320;
+    } else {
+      state.voice.speakHold[uid] = 0;
+    }
+    if (!!state.voice.speaking[uid] !== speaking) {
+      state.voice.speaking[uid] = speaking;
+      updateSpeakingUI();
+    }
+  }
+}
+
+function startSpeakingLoop() {
+  if (state.voice.speakTimer) return;
+  state.voice.speakTimer = setInterval(speakingTick, 100);
+}
+
+function stopSpeakingLoop() {
+  if (state.voice.speakTimer) clearInterval(state.voice.speakTimer);
+  state.voice.speakTimer = null;
+  for (const uid of Object.keys(state.voice.speakSources || {})) {
+    const cur = state.voice.speakSources[uid];
+    if (cur) { try { cur.source.disconnect(); } catch {} try { cur.analyser.disconnect(); } catch {} try { cur.sink.disconnect(); } catch {} }
+  }
+  state.voice.speakSources = {};
+  state.voice.speaking = {};
+  state.voice.speakHold = {};
+  updateSpeakingUI();
+}
+
 function syncAudioElements() {
   const cont = $('audio-container');
   const wanted = [];
@@ -2264,6 +2570,7 @@ function syncAudioElements() {
     }
   }
   for (const w of wanted) {
+    if (w.kind === 'mic') setSpeakingSource(w.peerId, w.track);
     if (!state.voice.audioEls[w.key]) {
       const el = document.createElement('audio');
       el.autoplay = true;
@@ -2285,6 +2592,14 @@ function syncAudioElements() {
       try { state.voice.audioEls[key].remove(); } catch {}
       delete state.voice.audioEls[key];
       delete state.voice.audioMeta[key];
+    }
+  }
+  const alive = new Set(wanted.filter((w) => w.kind === 'mic').map((w) => w.peerId));
+  alive.add(state.me.id);
+  for (const uid of Object.keys(state.voice.speakSources || {})) {
+    if (!alive.has(uid)) {
+      setSpeakingSource(uid, null);
+      state.voice.speaking[uid] = false;
     }
   }
   applyVolumes();
@@ -2365,6 +2680,12 @@ function renderVoiceView() {
 
   const bodyEl = document.querySelector('.voice-body');
   if (bodyEl) bodyEl.classList.toggle('has-stage', stageEl.children.length > 0);
+
+  // если на экране есть хоть один стрим — включаем сбор статистики (и у зрителя тоже)
+  if (tilesEl.children.length || stageEl.children.length) {
+    const anyScreen = [...tilesEl.children, ...stageEl.children].some((el) => el.classList && el.classList.contains('kind-screen'));
+    if (anyScreen) startStatsLoop();
+  }
 
   syncAudioElements();
 }

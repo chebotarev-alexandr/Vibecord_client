@@ -1,4 +1,5 @@
-const { app, BrowserWindow, ipcMain, desktopCapturer, session, protocol, net } = require('electron');
+const os = require('os');
+const { app, BrowserWindow, ipcMain, desktopCapturer, session, protocol, net, powerSaveBlocker } = require('electron');
 const path = require('path');
 const { pathToFileURL } = require('url');
 
@@ -50,6 +51,7 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: false,
+      backgroundThrottling: false,
     },
   });
   win.loadURL('app://bundle/index.html');
@@ -133,6 +135,12 @@ function setupUpdater() {
   setInterval(check, 30 * 60 * 1000);
 }
 
+// Стрим экрана — кор-фича: не даём Chromium душить рендерер в фоне и когда окно перекрыто.
+app.commandLine.appendSwitch('disable-background-timer-throttling');
+app.commandLine.appendSwitch('disable-renderer-backgrounding');
+app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+
 app.whenReady().then(() => {
   registerAppProtocol();
 
@@ -215,6 +223,30 @@ app.whenReady().then(() => {
 
   ipcMain.handle('screen:setSource', (event, id) => {
     pendingScreenSource = id || null;
+    return true;
+  });
+
+  // Boost priority + prevent display sleep while streaming.
+  let streamBlocker = null;
+  const childPids = () => {
+    const pids = new Set([process.pid]);
+    try { for (const m of app.getAppMetrics()) pids.add(m.pid); } catch {}
+    return [...pids];
+  };
+  ipcMain.handle('app:streaming', (_ev, on) => {
+    try {
+      if (on) {
+        if (!streamBlocker) streamBlocker = powerSaveBlocker.start('prevent-display-sleep');
+        for (const pid of childPids()) {
+          try { os.setPriority(pid, os.constants.priority.PRIORITY_HIGH_PRIORITY); } catch {}
+        }
+      } else {
+        if (streamBlocker) { try { powerSaveBlocker.stop(streamBlocker); } catch {} streamBlocker = null; }
+        for (const pid of childPids()) {
+          try { os.setPriority(pid, os.constants.priority.PRIORITY_NORMAL); } catch {}
+        }
+      }
+    } catch (e) { /* привилегии могут не позволить понизить nice — не критично */ }
     return true;
   });
 
