@@ -76,6 +76,10 @@ jobs:
         run: cd mobile && npm install --no-audit --no-fund
       - name: Add Android platform
         run: cd mobile && npx cap add android
+      - name: Apply app icons and splash screens
+        run: |
+          cd mobile
+          if [ -d android-assets ]; then cp -r android-assets/* android/app/src/main/res/; fi
       - name: Patch manifest and version
         run: |
           cd mobile
