@@ -1,0 +1,14 @@
+{
+  "appId": "com.vibecord.app",
+  "appName": "Vibecord",
+  "webDir": "www",
+  "server": {
+    "url": "https://132-243-115-71.sslip.io",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#100f0e",
+    "captureInput": true
+  }
+}

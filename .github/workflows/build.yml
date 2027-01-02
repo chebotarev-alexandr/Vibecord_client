@@ -48,8 +48,52 @@ jobs:
             dist/*.blockmap
           if-no-files-found: ignore
 
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools" > /dev/null
+      - name: Install Capacitor deps
+        run: cd mobile && npm install --no-audit --no-fund
+      - name: Add Android platform
+        run: cd mobile && npx cap add android
+      - name: Patch manifest and version
+        run: |
+          cd mobile
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] || VERSION="0.0.0-dev"
+          python3 ci-patch-manifest.py android/app/src/main/AndroidManifest.xml "$VERSION"
+      - name: Build APK
+        run: |
+          cd mobile/android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+      - name: Collect APK
+        run: |
+          cd mobile
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] || VERSION="0.0.0-dev"
+          mkdir -p ../dist-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk "../dist-android/Vibecord-${VERSION}.apk"
+          ls -lh ../dist-android
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vibecord-android
+          path: dist-android/*.apk
+          if-no-files-found: error
+
   release:
-    needs: build
+    needs: [build, android]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:

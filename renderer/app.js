@@ -28,7 +28,8 @@ function playSound(name) {
 }
 
 const state = {
-  server: localStorage.getItem('dl-server') || 'http://localhost:8080',
+  server: localStorage.getItem('dl-server') ||
+    (location.protocol === 'http:' || location.protocol === 'https:' ? location.origin : 'http://localhost:8080'),
   token: localStorage.getItem('dl-token') || '',
   secret: localStorage.getItem('dl-secret') || '',
   me: JSON.parse(localStorage.getItem('dl-me') || 'null'),
@@ -490,6 +491,7 @@ function selectChannel(id) {
   state.dmMode = false;
   state.currentDMId = null;
   state.currentChannelId = id;
+  openMainMobile();
   const ch = currentChannel();
   renderAll();
   if (ch && ch.type === 'voice') return;
@@ -499,6 +501,17 @@ function selectChannel(id) {
     renderMessages();
     if (ch && ch.type === 'text') markChannelRead(id);
   });
+}
+
+/* ---------------- мобильная навигация ---------------- */
+
+function openMainMobile() {
+  const v = $('app-view');
+  if (v) v.classList.add('mob-chat');
+}
+function closeMainMobile() {
+  const v = $('app-view');
+  if (v) v.classList.remove('mob-chat');
 }
 
 /* ---------------- rendering ---------------- */
@@ -724,6 +737,7 @@ async function openDM(dmId) {
   state.dmMode = true;
   state.currentDMId = dmId;
   state.currentChannelId = null;
+  openMainMobile();
   renderSidebar();
   renderMain();
   renderGuildList();
@@ -1956,10 +1970,16 @@ function pickScreenSource() {
 
 async function toggleScreen() {
   if (state.media.screenTrack) { stopScreen(); return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+    toast('Стрим экрана недоступен на этом устройстве');
+    return;
+  }
   try {
-    const id = await pickScreenSource();
-    if (!id) return;
-    await window.desktop.setScreenSource(id);
+    if (window.desktop) {
+      const id = await pickScreenSource();
+      if (!id) return;
+      await window.desktop.setScreenSource(id);
+    }
     const fps = Number(state.media.screenFps) || 30;
     const stream = await navigator.mediaDevices.getDisplayMedia({
       video: screenConstraints(state.media.screenRes, fps),
@@ -2742,6 +2762,7 @@ function bindUI() {
   $('btn-cam').onclick = toggleCam;
   $('btn-screen').onclick = toggleScreen;
   $('btn-noise').onclick = toggleNoise;
+  $('btn-back').onclick = closeMainMobile;
   $('btn-settings').onclick = openDeviceSettings;
   $('btn-deafen').onclick = toggleDeafen;
 

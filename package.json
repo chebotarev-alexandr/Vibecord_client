@@ -1,7 +1,7 @@
 {
   "name": "discord-lite",
   "productName": "Discord Lite",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Lightweight Discord-like client: servers, text channels, voice channels with screen share, webcam and noise suppression.",
   "main": "main.js",
   "author": {
